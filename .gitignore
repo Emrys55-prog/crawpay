@@ -2,11 +2,15 @@
 .env.*
 !.env.example
 
-/vendor/
-/node_modules/
-/.venv/
+.venv/
 __pycache__/
 *.pyc
+.pytest_cache/
 
 /storage/logs/*
 /storage/callbacks/*
+!/storage/logs/.gitkeep
+!/storage/callbacks/.gitkeep
+
+repo_dump.txt
+mpesa-app/
