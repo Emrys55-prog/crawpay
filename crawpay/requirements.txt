@@ -1,0 +1,12 @@
+# Exact versions: FastAPI is pre-1.0 and has shipped breaking changes in minor releases,
+# and SQLAlchemy 2.1 changed defaults. Upgrade deliberately, then run the full test suite.
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn[standard]==0.55.0
+pydantic==2.14.4
+pydantic-settings==2.16.3
+SQLAlchemy==2.1.9
+PyMySQL==1.2.4
+cryptography==50.0.2   # PyMySQL needs it for MySQL 8 caching_sha2_password logins
+PyNaCl==1.6.2          # libsodium: same XChaCha20-Poly1305 as the PHP version
+alembic==1.20.1

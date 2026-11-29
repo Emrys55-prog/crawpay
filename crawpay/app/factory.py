@@ -1,0 +1,40 @@
+"""Application factory. Kept separate from app/main.py so tests can build apps with their own settings."""
+from __future__ import annotations
+
+from fastapi import FastAPI
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from app import __version__
+from app.api.health import router as health_router
+from app.core.config import Settings, get_settings
+from app.core.errors import register_exception_handlers
+from app.core.logging_setup import configure_logging
+from app.core.middleware import RequestContextMiddleware, SecurityHeadersMiddleware
+from app.core.static import mount_assets
+
+
+def create_app(settings: Settings | None = None, *, setup_logging: bool = True) -> FastAPI:
+    settings = settings or get_settings()
+    if setup_logging:
+        configure_logging(settings)
+
+    show_docs = not settings.is_production
+    app = FastAPI(
+        title=settings.app_name,
+        version=__version__,
+        docs_url="/docs" if show_docs else None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if show_docs else None,
+        # NOTE: FastAPI(debug=True) is deliberately never used: it can put stack traces in responses.
+    )
+
+    register_exception_handlers(app)
+
+    # add_middleware puts the LAST one added outermost, so add innermost first.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts_list)
+    app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware, hsts=settings.is_production)
+
+    app.include_router(health_router)
+    mount_assets(app, settings)
+    return app
