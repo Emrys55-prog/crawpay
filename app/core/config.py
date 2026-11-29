@@ -1,4 +1,8 @@
-"""Application settings, read from environment variables and the .env file."""
+"""Application settings, read from environment variables and the .env file.
+
+Deployment-wide settings live here. Per-organization Daraja credentials do NOT:
+they are stored encrypted in the database (see app/services/mpesa/credentials.py).
+"""
 from __future__ import annotations
 
 import os
@@ -7,37 +11,119 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import dotenv_values
-from pydantic import SecretStr
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
 
+_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ENV_FILE, env_file_encoding="utf-8", extra="ignore")
 
+    # --- application
     app_name: str = "CrawPay"
     app_env: Literal["development", "testing", "production"] = "development"
-    app_debug: bool = False
+    app_debug: bool = False  # only checked in production (must be false); use LOG_LEVEL for verbosity
     app_url: str = "http://localhost:8000"
+    # Comma-separated Host header values the app answers to (Host-header attack defence).
+    allowed_hosts: str = "localhost,127.0.0.1"
 
+    # --- paths
+    assets_dir: Path = PROJECT_ROOT / "public" / "assets"
+
+    # --- logging
+    log_level: str = "INFO"
+    log_to_file: bool = False  # development convenience; in the cloud log to stdout and let the platform collect it
+    log_path: Path = Path("storage/logs")  # relative paths are resolved against the project root
+
+    # --- database (runtime user: should have NO schema-changing privileges in production)
     db_host: str = "127.0.0.1"
     db_port: int = 3306
     db_database: str
     db_username: str
     db_password: SecretStr = SecretStr("")
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
+    db_connect_timeout: int = 5   # seconds to open a connection
+    db_read_timeout: int = 30     # seconds to wait for a query result
 
+    # Optional separate account for migrations (needs CREATE/ALTER). Falls back to the runtime user.
+    db_migration_username: str | None = None
+    db_migration_password: SecretStr | None = None
+
+    # --- Safaricom (deployment-wide only)
     mpesa_callback_base_url: str = ""
+
+    # ------------------------------------------------------------------ validators
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalise_log_level(cls, value: object) -> str:
+        level = str(value).strip().upper()
+        if level not in _LOG_LEVELS:
+            raise ValueError(f"LOG_LEVEL must be one of {', '.join(_LOG_LEVELS)}")
+        return level
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _normalise_allowed_hosts(cls, value: str) -> str:
+        hosts = [h.strip() for h in value.split(",") if h.strip()]
+        if not hosts:
+            raise ValueError("ALLOWED_HOSTS needs at least one host")
+        return ",".join(hosts)
+
+    @model_validator(mode="after")
+    def _production_guard(self) -> Settings:
+        if self.app_env != "production":
+            return self
+        problems: list[str] = []
+        if self.app_debug:
+            problems.append("APP_DEBUG must be false in production")
+        if not self.app_url.startswith("https://"):
+            problems.append("APP_URL must start with https:// in production")
+        hosts = self.allowed_hosts_list
+        if "*" in hosts or all(h in _LOCAL_HOSTS for h in hosts):
+            problems.append("ALLOWED_HOSTS must list your real domain(s) in production, not * or localhost")
+        if not self.db_password.get_secret_value():
+            problems.append("DB_PASSWORD must be set in production")
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+    # ------------------------------------------------------------------ derived values
+    @property
+    def allowed_hosts_list(self) -> list[str]:
+        return [h for h in self.allowed_hosts.split(",") if h]
+
+    @property
+    def log_dir(self) -> Path:
+        return self.log_path if self.log_path.is_absolute() else PROJECT_ROOT / self.log_path
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env == "production"
 
     @property
     def database_url(self) -> URL:
+        return self._url(self.db_username, self.db_password.get_secret_value())
+
+    @property
+    def migration_database_url(self) -> URL:
+        if self.db_migration_username:
+            password = self.db_migration_password.get_secret_value() if self.db_migration_password else ""
+            return self._url(self.db_migration_username, password)
+        return self.database_url
+
+    def _url(self, username: str, password: str) -> URL:
         # URL.create escapes special characters in the password for us.
         return URL.create(
             "mysql+pymysql",
-            username=self.db_username,
-            password=self.db_password.get_secret_value(),
+            username=username,
+            password=password,
             host=self.db_host,
             port=self.db_port,
             database=self.db_database,

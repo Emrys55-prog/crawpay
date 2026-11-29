@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.db.session import get_engine
 
 
@@ -21,3 +21,33 @@ def engine():
     except SQLAlchemyError as exc:
         pytest.skip(f"database not reachable: {str(exc.__cause__ or exc)[:150]}")
     return eng
+
+
+@pytest.fixture
+def make_settings(tmp_path):
+    """Build a Settings object that ignores .env, so tests are hermetic.
+    Every field the tests rely on is set explicitly, so stray environment variables cannot change results."""
+
+    def make(**overrides) -> Settings:
+        values = dict(
+            app_name="CrawPay",
+            app_env="testing",
+            app_debug=False,
+            app_url="http://testserver",
+            allowed_hosts="testserver",
+            assets_dir=tmp_path / "assets",
+            log_level="INFO",
+            log_to_file=False,
+            log_path=tmp_path / "logs",
+            db_host="127.0.0.1",
+            db_port=3306,
+            db_database="test_db",
+            db_username="test_user",
+            db_password="test-pass",
+            db_migration_username=None,
+            db_migration_password=None,
+        )
+        values.update(overrides)
+        return Settings(_env_file=None, **values)
+
+    return make

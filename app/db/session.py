@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from functools import lru_cache
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -13,10 +13,19 @@ from app.core.config import get_settings
 
 @lru_cache
 def get_engine() -> Engine:
+    settings = get_settings()
     return create_engine(
-        get_settings().database_url,
+        settings.database_url,
+        echo=False,  # never echo SQL: statements and parameters can contain secrets
         pool_pre_ping=True,   # drop dead connections instead of failing a request
         pool_recycle=1800,
+        pool_size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
+        connect_args={
+            "connect_timeout": settings.db_connect_timeout,
+            "read_timeout": settings.db_read_timeout,
+            "write_timeout": settings.db_read_timeout,
+        },
     )
 
 
@@ -36,3 +45,8 @@ def get_db() -> Iterator[Session]:
         yield session
     finally:
         session.close()
+
+
+def check_database(session: Session) -> None:
+    """Raises if the database cannot answer a trivial query."""
+    session.execute(text("SELECT 1"))

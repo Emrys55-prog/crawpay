@@ -13,4 +13,7 @@ __pycache__/
 !/storage/callbacks/.gitkeep
 
 repo_dump.txt
+
+# local virtual environments
 mpesa-app/
+venv/
