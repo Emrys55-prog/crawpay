@@ -20,6 +20,10 @@ _OWNER = "FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE"
 STATEMENTS = (
     # sessions
     "DELETE FROM sessions",
+    # The baseline declared expires_at as a bare `TIMESTAMP NOT NULL`. On servers where timestamp defaults are implicit
+    # that column silently got the default '0000-00-00 00:00:00', and strict mode (NO_ZERO_DATE) then refuses ANY
+    # later ALTER of the table with error 1067. Give it a real default first.
+    "ALTER TABLE sessions MODIFY expires_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
     "ALTER TABLE sessions DROP FOREIGN KEY fk_sessions_user",
     "ALTER TABLE sessions DROP COLUMN payload,"
     " MODIFY user_id BIGINT UNSIGNED NOT NULL,"
