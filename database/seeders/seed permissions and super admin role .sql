@@ -12,6 +12,9 @@ INSERT IGNORE INTO permissions (name, description, scope) VALUES
     ('organizations.create',     'Register organizations',                'platform'),
     ('organizations.update',     'Update organization details',           'platform'),
     ('organizations.suspend',    'Suspend or reactivate organizations',   'platform'),
+    ('platform.users.manage',      'Manage platform users',                 'platform'),
+    ('platform.transactions.view', 'View transactions across organizations','platform'),
+    ('platform.audit_logs.view',   'View platform audit logs',              'platform'),
 
     ('clients.view',             'View merchant clients',                 'organization'),
     ('clients.create',           'Register merchant clients',             'organization'),
@@ -30,6 +33,7 @@ INSERT IGNORE INTO permissions (name, description, scope) VALUES
     ('roles.view',               'View roles',                            'organization'),
     ('roles.create',             'Create roles',                          'organization'),
     ('roles.update',             'Update roles',                          'organization'),
+    ('roles.delete',             'Delete roles',                          'organization'),
     ('roles.assign',             'Assign roles to users',                 'organization'),
 
     ('payments.view',            'View payment settings',                 'organization'),
@@ -41,9 +45,9 @@ INSERT IGNORE INTO permissions (name, description, scope) VALUES
 INSERT IGNORE INTO roles (organization_id, name, description, is_system)
 VALUES (NULL, 'Super Admin', 'Platform administrator', 1);
 
--- Super Admin receives every permission.
+-- Super Admin receives platform permissions only, never organization data permissions.
 INSERT IGNORE INTO role_permissions (role_id, permission_id)
 SELECT r.id, p.id
   FROM roles r
  CROSS JOIN permissions p
- WHERE r.organization_id IS NULL AND r.name = 'Super Admin';
+ WHERE r.organization_id IS NULL AND r.name = 'Super Admin' AND p.scope = 'platform';

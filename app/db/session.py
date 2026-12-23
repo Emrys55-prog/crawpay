@@ -25,6 +25,8 @@ def get_engine() -> Engine:
             "connect_timeout": settings.db_connect_timeout,
             "read_timeout": settings.db_read_timeout,
             "write_timeout": settings.db_read_timeout,
+            # Every timestamp is stored and compared in UTC.
+            "init_command": "SET time_zone = '+00:00'",
         },
     )
 

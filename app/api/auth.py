@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Request, Response
+from sqlalchemy.orm import Session
+
+from app.api.schemas import ChangePasswordIn, LoginIn, MfaVerifyIn, PasswordIn, SetupIn
+from app.api.security import (Principal, client_ip, current_user, pending_session, same_origin, settings_of)
+from app.core.config import Settings
+from app.core.deps import get_encryption_service
+from app.core.errors import AppError
+from app.db.session import get_db
+from app.services.auth import audit, mfa, passwords, rbac, sessions, throttle, tokens
+from app.services.auth.db import one, run
+from app.services.security.encryption import EncryptionService
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+PUBLIC = (("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/setup-password"))
+BAD_LOGIN = AppError(401, "INVALID_CREDENTIALS", "Incorrect email or password.")
+
+
+def _cookie(response: Response, settings: Settings, token: str, *, pending: bool = False) -> None:
+    seconds = sessions.PENDING_MINUTES * 60 if pending else settings.session_absolute_hours * 3600
+    response.set_cookie(settings.session_cookie_name, token, max_age=seconds, path="/", httponly=True,
+                        secure=settings.is_production, samesite="lax")
+
+
+def _encryption(request: Request) -> EncryptionService:
+    return get_encryption_service()
+
+
+def _ok(**data) -> dict:
+    return {"success": True, "data": data}
+
+
+def _session_info(settings: Settings, token: str, p_mfa_pending: bool, db: Session, user_id: int) -> dict:
+    enrolled = mfa.enrolled(db, user_id)
+    return {"csrf_token": sessions.csrf_token(settings, token), "mfa_pending": p_mfa_pending,
+            "mfa_enrolled": enrolled,
+            "mfa_enrolment_required": settings.mfa_required and not enrolled and rbac.is_administrator(db, user_id)}
+
+
+@router.post("/login")
+def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db),
+          _=Depends(same_origin)) -> dict:
+    settings, ip = settings_of(request), client_ip(request)
+    email = body.email.strip().lower()
+    attempt = throttle.begin_attempt(db, email, ip)
+    user = one(db, "SELECT u.id, u.organization_id, u.password_hash, u.status, o.status AS org_status"
+                   " FROM users u LEFT JOIN organizations o ON o.id = u.organization_id WHERE u.email = :e", e=email)
+    service = passwords.password_service(settings)
+    matches, new_hash = service.verify(body.password, user["password_hash"] if user else None)
+    allowed = bool(user) and user["status"] == "active" and user["org_status"] in (None, "active")
+    if not (matches and allowed):
+        audit.record(db, "login.failed", user_id=user["id"] if user else None,
+                     organization_id=user["organization_id"] if user else None, ip=ip)
+        db.commit()
+        raise BAD_LOGIN
+    throttle.mark_success(db, attempt)
+    if new_hash:
+        run(db, "UPDATE users SET password_hash = :h WHERE id = :u", h=new_hash, u=user["id"])
+    old = request.cookies.get(settings.session_cookie_name)
+    if old:
+        run(db, "DELETE FROM sessions WHERE id = :i", i=sessions.digest(old))  # never reuse a pre-login token
+    needs = mfa.enrolled(db, user["id"]) or (settings.mfa_required and rbac.is_administrator(db, user["id"]))
+    token = sessions.create(db, settings, user["id"], ip=ip, user_agent=request.headers.get("user-agent", ""),
+                            pending=needs)
+    run(db, "UPDATE users SET last_login_at = NOW() WHERE id = :u", u=user["id"])
+    audit.record(db, "login.succeeded", user_id=user["id"], organization_id=user["organization_id"], ip=ip)
+    info = _session_info(settings, token, needs, db, user["id"])
+    db.commit()
+    _cookie(response, settings, token, pending=needs)
+    return _ok(**info)
+
+
+@router.post("/logout")
+def logout(request: Request, response: Response, p: Principal = Depends(pending_session),
+           db: Session = Depends(get_db)) -> dict:
+    sessions.revoke(db, p.session_id)
+    audit.record(db, "logout", user_id=p.user_id, organization_id=p.organization_id, ip=client_ip(request))
+    db.commit()
+    response.delete_cookie(settings_of(request).session_cookie_name, path="/")
+    return _ok()
+
+
+@router.get("/me")
+def me(request: Request, p: Principal = Depends(pending_session), db: Session = Depends(get_db)) -> dict:
+    info = _session_info(settings_of(request), p.token, p.mfa_pending, db, p.user_id)
+    return _ok(user={"id": p.user_id, "name": p.name, "email": p.email, "organization_id": p.organization_id},
+               permissions=sorted(p.permissions), **info)
+
+
+def _check_current(db: Session, request: Request, p: Principal, password: str) -> None:
+    """Re-checks the logged-in user's password, throttled like a login."""
+    attempt = throttle.begin_attempt(db, f"pw:{p.user_id}", client_ip(request))
+    stored = one(db, "SELECT password_hash FROM users WHERE id = :u", u=p.user_id)["password_hash"]
+    ok, _ = passwords.password_service(settings_of(request)).verify(password, stored)
+    if not ok:
+        audit.record(db, "password.check_failed", user_id=p.user_id, organization_id=p.organization_id,
+                     ip=client_ip(request))
+        db.commit()
+        raise AppError(401, "INVALID_CREDENTIALS", "Incorrect password.")
+    throttle.mark_success(db, attempt)
+
+
+@router.post("/confirm-password")
+def confirm_password(body: PasswordIn, request: Request, p: Principal = Depends(current_user),
+                     db: Session = Depends(get_db)) -> dict:
+    _check_current(db, request, p, body.password)
+    run(db, "UPDATE sessions SET password_confirmed_at = NOW() WHERE id = :i", i=p.session_id)
+    db.commit()
+    return _ok()
+
+
+@router.post("/change-password")
+def change_password(body: ChangePasswordIn, request: Request, response: Response,
+                    p: Principal = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    settings = settings_of(request)
+    _check_current(db, request, p, body.current_password)
+    passwords.check_policy(body.new_password, p.email, p.name)
+    if body.new_password == body.current_password:
+        raise AppError(422, "WEAK_PASSWORD", "Choose a password you have not used just now.")
+    run(db, "UPDATE users SET password_hash = :h, password_changed_at = NOW() WHERE id = :u",
+        h=passwords.password_service(settings).hash(body.new_password), u=p.user_id)
+    sessions.revoke_user(db, p.user_id)
+    token = sessions.create(db, settings, p.user_id, ip=client_ip(request),
+                            user_agent=request.headers.get("user-agent", ""), pending=False, mfa_verified=True)
+    audit.record(db, "password.changed", user_id=p.user_id, organization_id=p.organization_id, ip=client_ip(request))
+    db.commit()
+    _cookie(response, settings, token)
+    return _ok(csrf_token=sessions.csrf_token(settings, token))
+
+
+@router.post("/setup-password")
+def setup_password(body: SetupIn, request: Request, db: Session = Depends(get_db), _=Depends(same_origin)) -> dict:
+    """Completes a setup or reset link. The link is spent only when the new password is acceptable."""
+    row = tokens.peek(db, body.token)
+    passwords.check_policy(body.password, row["email"], row["name"])
+    tokens.consume(db, row["id"])
+    run(db, "UPDATE users SET password_hash = :h, password_changed_at = NOW() WHERE id = :u",
+        h=passwords.password_service(settings_of(request)).hash(body.password), u=row["user_id"])
+    sessions.revoke_user(db, row["user_id"])
+    audit.record(db, "password.set_via_link", user_id=row["user_id"], organization_id=row["organization_id"],
+                 ip=client_ip(request))
+    db.commit()
+    return _ok()
+
+
+@router.post("/mfa/enrol")
+def mfa_enrol(request: Request, p: Principal = Depends(pending_session), db: Session = Depends(get_db)) -> dict:
+    settings = settings_of(request)
+    secret, uri = mfa.enrol(db, _encryption(request), p.user_id, p.email, settings.app_name)
+    db.commit()
+    return _ok(secret=secret, otpauth_uri=uri)
+
+
+@router.post("/mfa/verify")
+def mfa_verify(body: MfaVerifyIn, request: Request, response: Response, p: Principal = Depends(pending_session),
+               db: Session = Depends(get_db)) -> dict:
+    settings, ip = settings_of(request), client_ip(request)
+    if (body.code is None) == (body.recovery_code is None):
+        raise AppError(422, "VALIDATION_ERROR", "Send either a code or a recovery code.")
+    state = mfa.state(db, p.user_id)
+    if state is None:
+        raise AppError(409, "MFA_NOT_ENROLLED", "Start enrolment first.")
+    first_time = state["confirmed_at"] is None
+    if first_time and body.code is None:
+        raise AppError(422, "VALIDATION_ERROR", "Confirm enrolment with a code from your app.")
+    attempt = throttle.begin_attempt(db, f"mfa:{p.user_id}", ip)
+    ok = (mfa.verify_code(db, _encryption(request), p.user_id, body.code) if body.code
+          else mfa.use_recovery_code(db, p.user_id, body.recovery_code))
+    if not ok:
+        audit.record(db, "mfa.failed", user_id=p.user_id, organization_id=p.organization_id, ip=ip)
+        db.commit()
+        raise AppError(401, "INVALID_CODE", "That code is not valid.")
+    throttle.mark_success(db, attempt)
+    recovery = mfa.confirm(db, p.user_id) if first_time else None
+    token = p.token
+    if p.mfa_pending:  # new token once the second factor is proven
+        sessions.revoke(db, p.session_id)
+        token = sessions.create(db, settings, p.user_id, ip=ip, user_agent=request.headers.get("user-agent", ""),
+                                pending=False, mfa_verified=True)
+        _cookie(response, settings, token)
+    else:
+        run(db, "UPDATE sessions SET mfa_verified_at = NOW() WHERE id = :i", i=p.session_id)
+    audit.record(db, "mfa.enrolled" if first_time else "mfa.verified", user_id=p.user_id,
+                 organization_id=p.organization_id, ip=ip)
+    db.commit()
+    return _ok(csrf_token=sessions.csrf_token(settings, token), recovery_codes=recovery)

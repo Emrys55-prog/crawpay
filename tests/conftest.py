@@ -46,6 +46,7 @@ def make_settings(tmp_path):
             db_password="test-pass",
             db_migration_username=None,
             db_migration_password=None,
+            csrf_key="test-only-csrf-key-0123456789abcdef",
         )
         values.update(overrides)
         return Settings(_env_file=None, **values)

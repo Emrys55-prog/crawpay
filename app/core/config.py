@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import dotenv_values
-from pydantic import SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -56,6 +56,17 @@ class Settings(BaseSettings):
     db_migration_username: str | None = None
     db_migration_password: SecretStr | None = None
 
+    # --- authentication
+    csrf_key: SecretStr = SecretStr("")  # at least 32 random characters
+    mfa_required: bool = True             # TOTP for Super Admin and Client Admin
+    session_idle_minutes: int = 30
+    session_platform_idle_minutes: int = 15
+    session_absolute_hours: int = 8
+    argon2_memory_kib: int = Field(65536, ge=19456)
+    argon2_time_cost: int = Field(3, ge=2)
+    argon2_parallelism: int = Field(4, ge=1)
+    password_hash_concurrency: int = Field(4, ge=1)
+
     # --- Safaricom (deployment-wide only)
     mpesa_callback_base_url: str = ""
 
@@ -90,6 +101,10 @@ class Settings(BaseSettings):
             problems.append("ALLOWED_HOSTS must list your real domain(s) in production, not * or localhost")
         if not self.db_password.get_secret_value():
             problems.append("DB_PASSWORD must be set in production")
+        if len(self.csrf_key.get_secret_value()) < 32:
+            problems.append("CSRF_KEY must be at least 32 characters in production")
+        if not self.mfa_required:
+            problems.append("MFA_REQUIRED must be true in production")
         if problems:
             raise ValueError("; ".join(problems))
         return self
@@ -98,6 +113,10 @@ class Settings(BaseSettings):
     @property
     def allowed_hosts_list(self) -> list[str]:
         return [h for h in self.allowed_hosts.split(",") if h]
+
+    @property
+    def session_cookie_name(self) -> str:
+        return "__Host-crawpay_session" if self.is_production else "crawpay_session"
 
     @property
     def log_dir(self) -> Path:

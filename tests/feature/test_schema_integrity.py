@@ -344,7 +344,7 @@ def test_an_organization_with_clients_cannot_be_deleted(chain):
 def _session_row(user_id):
     from datetime import datetime, timedelta
     return {
-        "id": secrets.token_hex(32), "user_id": user_id, "payload": "x",
+        "id": secrets.token_hex(32), "user_id": user_id,
         "expires_at": (datetime.now() + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"),
     }
 

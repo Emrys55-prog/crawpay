@@ -2096,15 +2096,20 @@ Security must be designed into the application rather than added only after the 
 
 Passwords must never be stored in plain text.
 
-Use PHP's password hashing and verification facilities.
+Passwords are hashed with Argon2id (`pwdlib`). The policy follows NIST SP 800-63B-4: at least 15 characters, no composition rules,
+no scheduled changes, a blocklist of common passwords and a check against the account's own details.
 
-The application should support:
+The application supports:
 
-- Secure password hashing.
-- Password verification.
-- Session protection.
-- Logout.
-- Appropriate password reset procedures.
+- Server-side sessions: a random token in an `HttpOnly`, `SameSite=Lax` cookie (`__Host-` prefixed in production); only its SHA-256 is stored.
+- Idle (30 minutes; 15 for platform users) and absolute (8 hours) session expiry, enforced on the server.
+- CSRF defence: same-origin check (`Sec-Fetch-Site`, `Origin` fallback), JSON only, plus an `X-CSRF-Token` header on authenticated writes.
+- Login throttling in `login_attempts`, recorded before the password is checked.
+- TOTP second factor with single-use recovery codes, required for Super Admin and Client Admin accounts.
+- One-time setup and reset links issued by an administrator (24 hours, single use, stored hashed).
+- Password re-confirmation before sensitive actions.
+- First Super Admin: `python -m scripts.create_super_admin`. Recovery: `python -m scripts.reset_super_admin`.
+  Daily housekeeping: `python -m scripts.cleanup_auth`. Behind a proxy, start uvicorn with `--forwarded-allow-ips` set to that proxy only.
 
 ## 24.2 Merchant API credentials
 

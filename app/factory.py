@@ -5,6 +5,9 @@ from fastapi import FastAPI
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app import __version__
+from fastapi import APIRouter
+
+from app.api import auth, roles, users
 from app.api.health import router as health_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
@@ -35,6 +38,11 @@ def create_app(settings: Settings | None = None, *, setup_logging: bool = True) 
     app.add_middleware(RequestContextMiddleware)
     app.add_middleware(SecurityHeadersMiddleware, hsts=settings.is_production)
 
+    app.state.settings = settings
     app.include_router(health_router)
+    api = APIRouter(prefix="/api/v1")
+    for module in (auth, users, roles):
+        api.include_router(module.router)
+    app.include_router(api)
     mount_assets(app, settings)
     return app

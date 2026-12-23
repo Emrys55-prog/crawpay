@@ -63,6 +63,13 @@ def context(organization_id: int, environment: str, field: str) -> str:
     return f"org={organization_id};env={environment};field={field}"
 
 
+def user_context(user_id: int, field: str) -> str:
+    """Like context(), for secrets owned by a user rather than an organization."""
+    if not isinstance(user_id, int) or isinstance(user_id, bool) or user_id < 1 or _NAME.fullmatch(field) is None:
+        raise EncryptionError("Invalid encryption context.")
+    return f"user={user_id};field={field}"
+
+
 def _decode_key(encoded: str) -> bytes:
     if not encoded.startswith("base64:"):
         raise EncryptionError('Encryption keys must start with "base64:".')
