@@ -23,7 +23,8 @@ _LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=ENV_FILE, env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=ENV_FILE, env_file_encoding="utf-8", extra="ignore",
+                                  hide_input_in_errors=True)
 
     # --- application
     app_name: str = "CrawPay"
@@ -67,6 +68,18 @@ class Settings(BaseSettings):
     argon2_parallelism: int = Field(4, ge=1)
     password_hash_concurrency: int = Field(4, ge=1)
 
+    # --- email (setup links, recovery, deletion notices)
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: SecretStr = SecretStr("")
+    smtp_from: str = ""
+    smtp_security: Literal["starttls", "ssl", "none"] = "starttls"
+    support_email: str = ""  # where organizations send written requests
+
+    # --- background work (recovery release, deletion start and erase)
+    run_scheduler: bool = True
+
     # --- Safaricom (deployment-wide only)
     mpesa_callback_base_url: str = ""
 
@@ -105,6 +118,10 @@ class Settings(BaseSettings):
             problems.append("CSRF_KEY must be at least 32 characters in production")
         if not self.mfa_required:
             problems.append("MFA_REQUIRED must be true in production")
+        if not self.smtp_host or not self.smtp_from or not self.support_email:
+            problems.append("SMTP_HOST, SMTP_FROM and SUPPORT_EMAIL must be set in production")
+        if self.smtp_security == "none":
+            problems.append("SMTP_SECURITY must not be none in production")
         if problems:
             raise ValueError("; ".join(problems))
         return self

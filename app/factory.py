@@ -1,19 +1,46 @@
 """Application factory. Kept separate from app/main.py so tests can build apps with their own settings."""
 from __future__ import annotations
 
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app import __version__
 from fastapi import APIRouter
 
-from app.api import auth, roles, users
+from app.api import auth, organization, platform, roles, users
+from app.api.link import router as link_router
 from app.api.health import router as health_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging_setup import configure_logging
 from app.core.middleware import RequestContextMiddleware, SecurityHeadersMiddleware
 from app.core.static import mount_assets
+from app.services.mail import Mailer
+from app.services.organizations import worker
+
+
+async def _scheduler(app: FastAPI) -> None:
+    while True:
+        try:
+            await asyncio.to_thread(worker.run_due, app.state.settings, app.state.mailer)
+        except Exception:  # keep the timer alive; details go to the log
+            logging.getLogger("app.worker").exception("Scheduled work failed")
+        await asyncio.sleep(60)
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    settings = app.state.settings
+    task = None
+    if settings.run_scheduler and settings.app_env != "testing":
+        task = asyncio.create_task(_scheduler(app))
+    yield
+    if task:
+        task.cancel()
 
 
 def create_app(settings: Settings | None = None, *, setup_logging: bool = True) -> FastAPI:
@@ -27,6 +54,7 @@ def create_app(settings: Settings | None = None, *, setup_logging: bool = True) 
         version=__version__,
         docs_url="/docs" if show_docs else None,
         redoc_url=None,
+        lifespan=_lifespan,
         openapi_url="/openapi.json" if show_docs else None,
         # NOTE: FastAPI(debug=True) is deliberately never used: it can put stack traces in responses.
     )
@@ -39,9 +67,11 @@ def create_app(settings: Settings | None = None, *, setup_logging: bool = True) 
     app.add_middleware(SecurityHeadersMiddleware, hsts=settings.is_production)
 
     app.state.settings = settings
+    app.state.mailer = Mailer(settings)
+    app.include_router(link_router)
     app.include_router(health_router)
     api = APIRouter(prefix="/api/v1")
-    for module in (auth, users, roles):
+    for module in (auth, users, roles, platform, organization):
         api.include_router(module.router)
     app.include_router(api)
     mount_assets(app, settings)

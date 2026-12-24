@@ -89,7 +89,10 @@ def world(engine):
     c = w.conn
     users = ",".join(str(i) for i in w.users) or "0"
     orgs = ",".join(str(i) for i in w.orgs) or "0"
-    for q in (f"DELETE FROM audit_logs WHERE user_id IN ({users}) OR organization_id IN ({orgs})",
+    for q in (f"DELETE FROM deletion_requests WHERE organization_id IN ({orgs})",
+              f"DELETE FROM recovery_requests WHERE organization_id IN ({orgs})",
+              f"DELETE FROM organization_credentials WHERE organization_id IN ({orgs})",
+              f"DELETE FROM audit_logs WHERE user_id IN ({users}) OR organization_id IN ({orgs})",
               f"DELETE FROM login_attempts WHERE email LIKE '%-{w.tag}@example.%' OR ip_address = 'testclient'"
               f" OR email REGEXP '^(pw|mfa):({users.replace(',', '|')})$'",
               f"DELETE FROM users WHERE id IN ({users})",

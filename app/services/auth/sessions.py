@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.services.auth.db import one, run
+from app.services.auth.rbac import MAY_SIGN_IN_SQL
 
 PENDING_MINUTES = 10  # time allowed to finish the second factor
 
@@ -39,13 +40,13 @@ def create(db: Session, settings: Settings, user_id: int, *, ip: str, user_agent
 def load(db: Session, settings: Settings, token: str):
     """The live session joined to its user and organization, or None. Also slides the idle window."""
     row = one(db,
-        "SELECT s.id AS session_id, s.mfa_verified_at, u.id AS user_id, u.organization_id, u.name, u.email,"
+        "SELECT s.id AS session_id, s.mfa_verified_at, u.id AS user_id, u.organization_id, u.name, u.email, o.status AS org_status,"
         " TIMESTAMPDIFF(SECOND, s.last_activity, NOW()) AS idle,"
         " TIMESTAMPDIFF(SECOND, s.password_confirmed_at, NOW()) AS confirmed_age"
         " FROM sessions s JOIN users u ON u.id = s.user_id"
         " LEFT JOIN organizations o ON o.id = u.organization_id"
         " WHERE s.id = :id AND s.expires_at > NOW() AND u.status = 'active'"
-        " AND (u.organization_id IS NULL OR o.status = 'active')",
+        f" AND {MAY_SIGN_IN_SQL}",
         id=digest(token))
     if row is None:
         return None

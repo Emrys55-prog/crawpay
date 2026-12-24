@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
 from app.services.auth.db import one, run
+from app.services.auth.rbac import MAY_SIGN_IN_SQL
 from app.services.auth.sessions import digest
 
 LIFETIME_HOURS = 24
@@ -28,10 +29,10 @@ def invalid() -> AppError:
 
 def peek(db: Session, token: str):
     row = one(db,
-        "SELECT t.id, t.user_id, u.email, u.name, u.organization_id FROM user_tokens t"
+        "SELECT t.id, t.user_id, t.purpose, u.email, u.name, u.organization_id FROM user_tokens t"
         " JOIN users u ON u.id = t.user_id LEFT JOIN organizations o ON o.id = u.organization_id"
         " WHERE t.token_hash = :h AND t.used_at IS NULL AND t.expires_at > NOW() AND u.status = 'active'"
-        " AND (u.organization_id IS NULL OR o.status = 'active')", h=digest(token))
+        f" AND {MAY_SIGN_IN_SQL}", h=digest(token))
     if row is None:
         raise invalid()
     return row

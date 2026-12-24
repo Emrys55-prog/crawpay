@@ -1,4 +1,13 @@
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints
+
+# No control characters: these strings end up in emails and logs.
+Name = Annotated[str, StringConstraints(min_length=1, max_length=150, pattern=r"^[^\x00-\x1f\x7f]+$")]
+Line = Annotated[str, StringConstraints(min_length=3, max_length=190, pattern=r"^[^\x00-\x1f\x7f]+$")]
+Phone = Annotated[str, StringConstraints(pattern=r"^\+?[0-9 ]{7,19}$")]
+Secret = Annotated[str, StringConstraints(min_length=8, max_length=200, pattern=r"^\S+$")]
+Number = Annotated[str, StringConstraints(pattern=r"^\d{5,10}$")]
 
 
 class _Strict(BaseModel):
@@ -59,3 +68,63 @@ class RoleUpdateIn(_Strict):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     description: str | None = Field(default=None, max_length=255)
     permissions: list[str] | None = Field(default=None, max_length=100)
+
+
+class RecoveryRequestIn(_Strict):
+    email: str = Field(min_length=3, max_length=190)
+
+
+class RecoveryConfirmIn(_Strict):
+    token: str = Field(min_length=20, max_length=200)
+
+
+class OrganizationCreateIn(_Strict):
+    name: Name
+    reference: Annotated[str, StringConstraints(max_length=100)] | None = None
+    contact_email: EmailStr
+    contact_phone: Phone | None = None
+    admin_name: Name
+    admin_email: EmailStr
+
+
+class OrganizationUpdateIn(_Strict):
+    name: Name | None = None
+    reference: Annotated[str, StringConstraints(max_length=100)] | None = None
+    contact_email: EmailStr | None = None
+    contact_phone: Phone | None = None
+
+
+class ContactsIn(_Strict):
+    contact_email: EmailStr | None = None
+    contact_phone: Phone | None = None
+
+
+class ReasonIn(_Strict):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class InviteIn(_Strict):
+    name: Name
+    email: EmailStr
+
+
+class WrittenRequestIn(_Strict):
+    written_reference: Line
+
+
+class ConfirmDeletionIn(_Strict):
+    written_reference: Line
+    message: str = Field(min_length=10, max_length=2000)
+
+
+class DeletionRequestIn(_Strict):
+    confirm: Literal["delete org"]
+
+
+class CredentialsIn(_Strict):
+    shortcode: Number
+    till_number: Number
+    transaction_type: Literal["CustomerBuyGoodsOnline", "CustomerPayBillOnline"]
+    consumer_key: Secret
+    consumer_secret: Secret
+    passkey: Secret

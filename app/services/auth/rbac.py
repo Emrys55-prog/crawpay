@@ -8,6 +8,15 @@ from app.services.auth.db import one, rows, run, scalar
 
 CLIENT_ADMIN = "Client Admin"
 SUPER_ADMIN = "Super Admin"
+# Only the built-in Client Admin role may ever hold these: custom roles cannot be given them.
+RESERVED = frozenset({"organization.delete"})
+# True when the row aliased `u` is a Client Admin. A constant: nothing from a request goes into it.
+IS_CLIENT_ADMIN_SQL = ("EXISTS (SELECT 1 FROM user_roles ca JOIN roles cr ON cr.id = ca.role_id"
+                       " WHERE ca.user_id = u.id AND cr.is_system = 1 AND cr.name = 'Client Admin')")
+# Who may sign in: platform users, members of an active organization, and Client Admins of one that is
+# waiting to be erased (so they can restore it).
+MAY_SIGN_IN_SQL = ("(u.organization_id IS NULL OR o.status = 'active'"
+                   f" OR (o.status = 'pending_deletion' AND {IS_CLIENT_ADMIN_SQL}))")
 
 
 def permissions_of(db: Session, user_id: int) -> frozenset[str]:
@@ -24,6 +33,17 @@ def is_administrator(db: Session, user_id: int) -> bool:
         "SELECT COUNT(*) FROM users u WHERE u.id = :u AND (u.organization_id IS NULL OR EXISTS ("
         " SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id"
         " WHERE ur.user_id = u.id AND r.is_system = 1 AND r.name = :n))", u=user_id, n=CLIENT_ADMIN))
+
+
+def requires_mfa(db: Session, user_id: int) -> bool:
+    """Administrators, and anyone who can change Daraja credentials."""
+    return is_administrator(db, user_id) or "payments.configure" in permissions_of(db, user_id)
+
+
+def client_admins(db: Session, organization_id: int) -> list[dict]:
+    """Active Client Admins who have finished setup."""
+    return rows(db, f"SELECT u.id, u.name, u.email FROM users u WHERE u.organization_id = :o AND u.status = 'active'"
+                    f" AND u.password_hash IS NOT NULL AND {IS_CLIENT_ADMIN_SQL} ORDER BY u.id", o=organization_id)
 
 
 def create_client_admin_role(db: Session, organization_id: int) -> int:
@@ -65,6 +85,8 @@ def set_role_permissions(db: Session, role_id: int, names: set[str], held: froze
                  n=names or {""})
     if {r["name"] for r in found} != names:
         raise AppError(422, "UNKNOWN_PERMISSION", "One or more permissions are not available to organizations.")
+    if names & RESERVED:
+        raise AppError(422, "UNKNOWN_PERMISSION", "One or more permissions are not available to custom roles.")
     require_subset(names, held)
     run(db, "DELETE FROM role_permissions WHERE role_id = :r", r=role_id)
     for row in found:

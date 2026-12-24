@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from sqlalchemy.orm import Session
 
-from app.api.schemas import ChangePasswordIn, LoginIn, MfaVerifyIn, PasswordIn, SetupIn
+from app.api.schemas import (ChangePasswordIn, LoginIn, MfaVerifyIn, PasswordIn, RecoveryConfirmIn, RecoveryRequestIn,
+                             SetupIn)
 from app.api.security import (Principal, client_ip, current_user, pending_session, same_origin, settings_of)
 from app.core.config import Settings
 from app.core.deps import get_encryption_service
@@ -11,10 +12,12 @@ from app.core.errors import AppError
 from app.db.session import get_db
 from app.services.auth import audit, mfa, passwords, rbac, sessions, throttle, tokens
 from app.services.auth.db import one, run
+from app.services.organizations import recovery
 from app.services.security.encryption import EncryptionService
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-PUBLIC = (("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/setup-password"))
+PUBLIC = (("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/setup-password"),
+          ("POST", "/api/v1/auth/recovery-request"), ("POST", "/api/v1/auth/recovery-confirm"))
 BAD_LOGIN = AppError(401, "INVALID_CREDENTIALS", "Incorrect email or password.")
 
 
@@ -36,7 +39,7 @@ def _session_info(settings: Settings, token: str, p_mfa_pending: bool, db: Sessi
     enrolled = mfa.enrolled(db, user_id)
     return {"csrf_token": sessions.csrf_token(settings, token), "mfa_pending": p_mfa_pending,
             "mfa_enrolled": enrolled,
-            "mfa_enrolment_required": settings.mfa_required and not enrolled and rbac.is_administrator(db, user_id)}
+            "mfa_enrolment_required": settings.mfa_required and not enrolled and rbac.requires_mfa(db, user_id)}
 
 
 @router.post("/login")
@@ -45,11 +48,11 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
     settings, ip = settings_of(request), client_ip(request)
     email = body.email.strip().lower()
     attempt = throttle.begin_attempt(db, email, ip)
-    user = one(db, "SELECT u.id, u.organization_id, u.password_hash, u.status, o.status AS org_status"
+    user = one(db, f"SELECT u.id, u.organization_id, u.password_hash, u.status, {rbac.MAY_SIGN_IN_SQL} AS may_sign_in"
                    " FROM users u LEFT JOIN organizations o ON o.id = u.organization_id WHERE u.email = :e", e=email)
     service = passwords.password_service(settings)
     matches, new_hash = service.verify(body.password, user["password_hash"] if user else None)
-    allowed = bool(user) and user["status"] == "active" and user["org_status"] in (None, "active")
+    allowed = bool(user) and user["status"] == "active" and bool(user["may_sign_in"])
     if not (matches and allowed):
         audit.record(db, "login.failed", user_id=user["id"] if user else None,
                      organization_id=user["organization_id"] if user else None, ip=ip)
@@ -61,10 +64,12 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
     old = request.cookies.get(settings.session_cookie_name)
     if old:
         run(db, "DELETE FROM sessions WHERE id = :i", i=sessions.digest(old))  # never reuse a pre-login token
-    needs = mfa.enrolled(db, user["id"]) or (settings.mfa_required and rbac.is_administrator(db, user["id"]))
+    needs = mfa.enrolled(db, user["id"]) or (settings.mfa_required and rbac.requires_mfa(db, user["id"]))
     token = sessions.create(db, settings, user["id"], ip=ip, user_agent=request.headers.get("user-agent", ""),
                             pending=needs)
     run(db, "UPDATE users SET last_login_at = NOW() WHERE id = :u", u=user["id"])
+    if not needs:  # a complete sign-in proves the account is not locked out
+        recovery.cancel_for_user(db, user["id"])
     audit.record(db, "login.succeeded", user_id=user["id"], organization_id=user["organization_id"], ip=ip)
     info = _session_info(settings, token, needs, db, user["id"])
     db.commit()
@@ -136,6 +141,8 @@ def setup_password(body: SetupIn, request: Request, db: Session = Depends(get_db
     row = tokens.peek(db, body.token)
     passwords.check_policy(body.password, row["email"], row["name"])
     tokens.consume(db, row["id"])
+    if row["purpose"] == "recovery":  # only now, when the link is actually used
+        mfa.remove(db, row["user_id"])
     run(db, "UPDATE users SET password_hash = :h, password_changed_at = NOW() WHERE id = :u",
         h=passwords.password_service(settings_of(request)).hash(body.password), u=row["user_id"])
     sessions.revoke_user(db, row["user_id"])
@@ -173,7 +180,8 @@ def mfa_verify(body: MfaVerifyIn, request: Request, response: Response, p: Princ
         db.commit()
         raise AppError(401, "INVALID_CODE", "That code is not valid.")
     throttle.mark_success(db, attempt)
-    recovery = mfa.confirm(db, p.user_id) if first_time else None
+    codes = mfa.confirm(db, p.user_id) if first_time else None
+    recovery.cancel_for_user(db, p.user_id)
     token = p.token
     if p.mfa_pending:  # new token once the second factor is proven
         sessions.revoke(db, p.session_id)
@@ -185,4 +193,23 @@ def mfa_verify(body: MfaVerifyIn, request: Request, response: Response, p: Princ
     audit.record(db, "mfa.enrolled" if first_time else "mfa.verified", user_id=p.user_id,
                  organization_id=p.organization_id, ip=ip)
     db.commit()
-    return _ok(csrf_token=sessions.csrf_token(settings, token), recovery_codes=recovery)
+    return _ok(csrf_token=sessions.csrf_token(settings, token), recovery_codes=codes)
+
+
+@router.post("/recovery-request", status_code=202)
+def recovery_request(body: RecoveryRequestIn, request: Request, tasks: BackgroundTasks,
+                     db: Session = Depends(get_db), _=Depends(same_origin)) -> dict:
+    """Same answer and same work before answering, whether or not the account exists."""
+    email = body.email.strip().lower()
+    throttle.begin_attempt(db, "rec:" + sessions.digest(email), client_ip(request))
+    tasks.add_task(recovery.start, settings_of(request), request.app.state.mailer, email, client_ip(request))
+    return _ok(message="If that account can be recovered, we have sent it an email.")
+
+
+@router.post("/recovery-confirm")
+def recovery_confirm(body: RecoveryConfirmIn, request: Request, tasks: BackgroundTasks,
+                     db: Session = Depends(get_db), _=Depends(same_origin)) -> dict:
+    notices = recovery.confirm(db, settings_of(request), body.token, client_ip(request))
+    db.commit()
+    tasks.add_task(request.app.state.mailer.send_all, notices)
+    return _ok()

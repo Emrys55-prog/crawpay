@@ -9,5 +9,6 @@ if __name__ == "__main__":
         a = run(db, "DELETE FROM sessions WHERE expires_at < NOW() - INTERVAL 1 DAY").rowcount
         b = run(db, "DELETE FROM user_tokens WHERE expires_at < NOW() - INTERVAL 7 DAY OR used_at < NOW() - INTERVAL 7 DAY").rowcount
         c = run(db, "DELETE FROM login_attempts WHERE attempted_at < NOW() - INTERVAL 90 DAY").rowcount
+        run(db, "DELETE FROM recovery_requests WHERE expires_at < NOW() - INTERVAL 90 DAY")
         db.commit()
     print(f"Removed {a} sessions, {b} links, {c} login attempts.")

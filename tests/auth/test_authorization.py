@@ -179,8 +179,9 @@ def test_every_route_is_protected_unless_explicitly_public(app):
                 outside_api.append(path)
             elif (method, path) not in public:
                 assert depends_on(route.dependant, {pending_session, current_user}), f"{method} {path} is unprotected"
-    assert set(outside_api) <= {"/health", "/health/db", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/health/live", "/health/ready", "/favicon.ico"}, outside_api
+    assert set(outside_api) <= {"/health", "/health/db", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/health/live", "/health/ready", "/favicon.ico", "/link"}, outside_api
 
 
-def test_the_public_list_is_exactly_login_and_setup(app):
-    assert set(auth_module.PUBLIC) == {("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/setup-password")}
+def test_the_public_list_is_exactly_login_setup_and_recovery(app):
+    assert set(auth_module.PUBLIC) == {("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/setup-password"),
+                                       ("POST", "/api/v1/auth/recovery-request"), ("POST", "/api/v1/auth/recovery-confirm")}

@@ -46,7 +46,8 @@ def test_relative_log_path_resolves_against_the_project_root(make_settings):
     assert make_settings(log_path=Path("storage/logs")).log_dir == PROJECT_ROOT / "storage" / "logs"
 
 
-GOOD_PROD = dict(app_env="production", app_url="https://pay.example.com", allowed_hosts="pay.example.com", db_password="x")
+GOOD_PROD = dict(app_env="production", app_url="https://pay.example.com", allowed_hosts="pay.example.com", db_password="x",
+                 smtp_host="smtp.example.com", smtp_from="no-reply@example.com", support_email="help@example.com")
 
 
 def test_production_accepts_a_safe_configuration(make_settings):
@@ -61,6 +62,8 @@ def test_production_accepts_a_safe_configuration(make_settings):
         dict(allowed_hosts="*"),
         dict(allowed_hosts="localhost,127.0.0.1"),
         dict(db_password=""),
+        dict(smtp_host=""),
+        dict(smtp_security="none"),
     ],
 )
 def test_production_refuses_unsafe_configuration(make_settings, bad):

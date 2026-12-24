@@ -12,9 +12,13 @@ INSERT IGNORE INTO permissions (name, description, scope) VALUES
     ('organizations.create',     'Register organizations',                'platform'),
     ('organizations.update',     'Update organization details',           'platform'),
     ('organizations.suspend',    'Suspend or reactivate organizations',   'platform'),
+    ('organizations.confirm_deletion', 'Confirm or reject organization deletion', 'platform'),
     ('platform.users.manage',      'Manage platform users',                 'platform'),
-    ('platform.transactions.view', 'View transactions across organizations','platform'),
     ('platform.audit_logs.view',   'View platform audit logs',              'platform'),
+
+    ('organization.view',        'View the organization profile',         'organization'),
+    ('organization.update',      'Update organization contacts',          'organization'),
+    ('organization.delete',      'Delete or restore the organization',    'organization'),
 
     ('clients.view',             'View merchant clients',                 'organization'),
     ('clients.create',           'Register merchant clients',             'organization'),

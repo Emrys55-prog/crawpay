@@ -116,8 +116,7 @@ class OrganizationCredentialService:
                 params,
             )
 
-        # TODO (when audit_logs exists): record "credentials saved" with actor,
-        # organization and environment. Never include any secret value.
+        # The route records the audit entry, in the same transaction. It never includes a secret.
 
     # ------------------------------------------------------------------- read
     def get_masked(self, organization_id: int, environment: str) -> dict[str, Any] | None:

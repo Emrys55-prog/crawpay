@@ -47,6 +47,10 @@ def make_settings(tmp_path):
             db_migration_username=None,
             db_migration_password=None,
             csrf_key="test-only-csrf-key-0123456789abcdef",
+            smtp_host="smtp.example.invalid",
+            smtp_from="no-reply@example.invalid",
+            smtp_security="starttls",
+            support_email="support@example.invalid",
         )
         values.update(overrides)
         return Settings(_env_file=None, **values)

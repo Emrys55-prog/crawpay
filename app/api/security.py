@@ -69,12 +69,15 @@ def pending_session(request: Request, db: Session = Depends(get_db), _=Depends(s
         if not hmac.compare_digest(request.headers.get("x-csrf-token", "").encode(), expected.encode()):
             raise AppError(403, "CSRF_REFUSED", "Missing or wrong CSRF token.")
     enrolled = mfa.enrolled(db, row["user_id"])
-    needed = enrolled or (settings.mfa_required and rbac.is_administrator(db, row["user_id"]))
+    needed = enrolled or (settings.mfa_required and rbac.requires_mfa(db, row["user_id"]))
     pending = needed and row["mfa_verified_at"] is None
+    permissions = frozenset() if pending else rbac.permissions_of(db, row["user_id"])
+    if row["org_status"] == "pending_deletion":
+        permissions &= rbac.RESERVED  # nothing but cancel/restore until the organization is restored
     return Principal(
         user_id=row["user_id"], organization_id=row["organization_id"], name=row["name"], email=row["email"],
         session_id=row["session_id"], token=token, mfa_pending=pending, mfa_enrolled=enrolled,
-        permissions=frozenset() if pending else rbac.permissions_of(db, row["user_id"]),
+        permissions=permissions,
         confirmed_age=row["confirmed_age"])
 
 
@@ -94,12 +97,32 @@ def deny(db: Session, request: Request, p: Principal, error: AppError) -> AppErr
     return error
 
 
+def _authorise(db: Session, request: Request, p: Principal, allowed: bool, recent: bool) -> Principal:
+    if not allowed:
+        raise deny(db, request, p, AppError(403, "FORBIDDEN", "You do not have permission to do this."))
+    if recent and (p.confirmed_age is None or p.confirmed_age > REAUTH_SECONDS):
+        raise AppError(403, "PASSWORD_CONFIRMATION_REQUIRED", "Confirm your password to continue.")
+    return p
+
+
 def require(permission: str, *, recent: bool = False):
     """Organization routes: a permission, a non-null organization and, optionally, a fresh password."""
     def dependency(request: Request, p: Principal = Depends(current_user), db: Session = Depends(get_db)) -> Principal:
-        if p.organization_id is None or permission not in p.permissions:
-            raise deny(db, request, p, AppError(403, "FORBIDDEN", "You do not have permission to do this."))
-        if recent and (p.confirmed_age is None or p.confirmed_age > REAUTH_SECONDS):
-            raise AppError(403, "PASSWORD_CONFIRMATION_REQUIRED", "Confirm your password to continue.")
-        return p
+        return _authorise(db, request, p, p.organization_id is not None and permission in p.permissions, recent)
+    return dependency
+
+
+def require_client_admin(permission: str, *, recent: bool = False):
+    """Like require(), but the caller must also hold the built-in Client Admin role."""
+    def dependency(request: Request, p: Principal = Depends(current_user), db: Session = Depends(get_db)) -> Principal:
+        allowed = (p.organization_id is not None and permission in p.permissions
+                   and rbac.is_administrator(db, p.user_id))
+        return _authorise(db, request, p, allowed, recent)
+    return dependency
+
+
+def require_platform(permission: str, *, recent: bool = False):
+    """Platform routes: a platform account (no organization) with the permission."""
+    def dependency(request: Request, p: Principal = Depends(current_user), db: Session = Depends(get_db)) -> Principal:
+        return _authorise(db, request, p, p.organization_id is None and permission in p.permissions, recent)
     return dependency
