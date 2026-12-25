@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
 from app.services.auth.db import one, run, scalar
+from app.services.clients.authentication import ATTEMPT_KEY as MERCHANT_KEY
 
 PAIR_LIMIT, IP_LIMIT, SPREAD_LIMIT, HARD_LIMIT, WINDOW_SECONDS = 5, 20, 10, 100, 900
 _RECENT = "attempted_at > NOW() - INTERVAL 900 SECOND AND succeeded = 0"
@@ -28,7 +29,8 @@ def begin_attempt(db: Session, key: str, ip: str) -> int:
     recent = scalar(db, base + " AND l.attempted_at > NOW() - INTERVAL 900 SECOND", k=key, since=since)
     pair = scalar(db, base + " AND l.attempted_at > NOW() - INTERVAL 900 SECOND AND l.ip_address = :ip",
                   k=key, since=since, ip=ip)
-    from_ip = scalar(db, f"SELECT COUNT(*) FROM login_attempts WHERE ip_address = :ip AND {_RECENT}", ip=ip)
+    from_ip = scalar(db, f"SELECT COUNT(*) FROM login_attempts WHERE ip_address = :ip AND {_RECENT}"
+                          " AND email <> :m", ip=ip, m=MERCHANT_KEY)
 
     wait = None
     if total > HARD_LIMIT or pair > PAIR_LIMIT or from_ip > IP_LIMIT:

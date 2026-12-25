@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, StringConstraints
 
 # No control characters: these strings end up in emails and logs.
 Name = Annotated[str, StringConstraints(min_length=1, max_length=150, pattern=r"^[^\x00-\x1f\x7f]+$")]
@@ -128,3 +128,22 @@ class CredentialsIn(_Strict):
     consumer_key: Secret
     consumer_secret: Secret
     passkey: Secret
+
+
+Website = Annotated[str, StringConstraints(max_length=255, pattern=r"^[^\x00-\x20\x7f]*$")]
+
+
+class ClientCreateIn(_Strict):
+    name: Name
+    website_url: Website | None = None
+    environment: Literal["sandbox", "production"]
+
+
+class ClientUpdateIn(_Strict):
+    name: Name | None = None
+    website_url: Website | None = None
+
+
+class RotateSecretIn(_Strict):
+    # Required on purpose: whoever rotates must say whether the old secret may live on.
+    keep_old_secret: StrictBool

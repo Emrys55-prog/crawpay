@@ -2,7 +2,8 @@ import pytest
 from sqlalchemy import text
 
 from app.api import auth as auth_module
-from app.api.security import current_user, pending_session
+from app.api.security import current_user, pending_session, require_merchant
+from fastapi.routing import iter_route_contexts
 from tests.auth.conftest import PW, Client, login
 
 NEW = "a good long passphrase 42"
@@ -169,16 +170,24 @@ def test_every_route_is_protected_unless_explicitly_public(app):
         return any(d.call in targets or depends_on(d, targets) for d in dependant.dependencies)
 
     public = {(m, p) for m, p in auth_module.PUBLIC}
-    outside_api = []
-    for route in app.routes:
+    outside_api, checked = [], set()
+    # iter_route_contexts looks inside included routers; app.routes alone does not show their routes.
+    for route in iter_route_contexts(app.routes):
         path, methods = getattr(route, "path", None), getattr(route, "methods", None)
-        if path is None or methods is None or not hasattr(route, "dependant"):
+        dependant = getattr(route, "dependant", None)
+        if path is None or methods is None or dependant is None:
             continue
         for method in methods - {"HEAD", "OPTIONS"}:
             if not path.startswith("/api/v1"):
                 outside_api.append(path)
-            elif (method, path) not in public:
-                assert depends_on(route.dependant, {pending_session, current_user}), f"{method} {path} is unprotected"
+                continue
+            checked.add((method, path))
+            if (method, path) not in public:
+                guards = {require_merchant} if path.startswith("/api/v1/merchant/") else {pending_session, current_user}
+                assert depends_on(dependant, guards), f"{method} {path} is unprotected"
+    # Guards against this test silently checking nothing.
+    assert {("GET", "/api/v1/users"), ("POST", "/api/v1/clients"), ("GET", "/api/v1/merchant/me")} <= checked
+    assert public <= checked
     assert set(outside_api) <= {"/health", "/health/db", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/health/live", "/health/ready", "/favicon.ico", "/link"}, outside_api
 
 

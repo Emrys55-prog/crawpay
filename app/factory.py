@@ -11,7 +11,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from app import __version__
 from fastapi import APIRouter
 
-from app.api import auth, organization, platform, roles, users
+from app.api import auth, clients, merchant, organization, platform, roles, users
 from app.api.link import router as link_router
 from app.api.health import router as health_router
 from app.core.config import Settings, get_settings
@@ -71,7 +71,7 @@ def create_app(settings: Settings | None = None, *, setup_logging: bool = True) 
     app.include_router(link_router)
     app.include_router(health_router)
     api = APIRouter(prefix="/api/v1")
-    for module in (auth, users, roles, platform, organization):
+    for module in (auth, users, roles, platform, organization, clients, merchant):
         api.include_router(module.router)
     app.include_router(api)
     mount_assets(app, settings)

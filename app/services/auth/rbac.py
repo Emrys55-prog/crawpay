@@ -10,6 +10,8 @@ CLIENT_ADMIN = "Client Admin"
 SUPER_ADMIN = "Super Admin"
 # Only the built-in Client Admin role may ever hold these: custom roles cannot be given them.
 RESERVED = frozenset({"organization.delete"})
+# Holding any of these requires a second factor: each can move or redirect payments.
+SENSITIVE = frozenset({"payments.configure", "clients.create", "clients.revoke_credentials"})
 # True when the row aliased `u` is a Client Admin. A constant: nothing from a request goes into it.
 IS_CLIENT_ADMIN_SQL = ("EXISTS (SELECT 1 FROM user_roles ca JOIN roles cr ON cr.id = ca.role_id"
                        " WHERE ca.user_id = u.id AND cr.is_system = 1 AND cr.name = 'Client Admin')")
@@ -36,8 +38,8 @@ def is_administrator(db: Session, user_id: int) -> bool:
 
 
 def requires_mfa(db: Session, user_id: int) -> bool:
-    """Administrators, and anyone who can change Daraja credentials."""
-    return is_administrator(db, user_id) or "payments.configure" in permissions_of(db, user_id)
+    """Administrators, and anyone who can change Daraja credentials or obtain a merchant secret."""
+    return is_administrator(db, user_id) or not SENSITIVE.isdisjoint(permissions_of(db, user_id))
 
 
 def client_admins(db: Session, organization_id: int) -> list[dict]:

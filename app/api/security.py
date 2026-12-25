@@ -11,6 +11,7 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.db.session import get_db
 from app.services.auth import audit, mfa, rbac, sessions
+from app.services.clients import authentication
 
 REAUTH_SECONDS = 600
 _SAFE = {"GET", "HEAD", "OPTIONS"}
@@ -126,3 +127,13 @@ def require_platform(permission: str, *, recent: bool = False):
     def dependency(request: Request, p: Principal = Depends(current_user), db: Session = Depends(get_db)) -> Principal:
         return _authorise(db, request, p, p.organization_id is None and permission in p.permissions, recent)
     return dependency
+
+
+def require_merchant(request: Request, db: Session = Depends(get_db)) -> authentication.Merchant:
+    """Merchant routes: an API key and secret. Session cookies play no part, so CSRF checks do not apply."""
+    settings = settings_of(request)
+    # Behind a proxy the scheme comes from X-Forwarded-Proto, trusted only from --forwarded-allow-ips.
+    if settings.is_production and request.url.scheme != "https":
+        raise AppError(403, "HTTPS_REQUIRED", "Use https. Rotate any secret that was sent without it.")
+    return authentication.authenticate(db, request.headers.get("authorization"), client_ip(request),
+                                       settings.app_name.replace('"', ""))
