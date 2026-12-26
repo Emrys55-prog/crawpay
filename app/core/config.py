@@ -82,6 +82,8 @@ class Settings(BaseSettings):
 
     # --- Safaricom (deployment-wide only)
     mpesa_callback_base_url: str = ""
+    stk_production_enabled: bool = False  # keep off until Phase 7 can receive the results
+    daraja_max_concurrent: int = Field(10, ge=1, le=100)
 
     # ------------------------------------------------------------------ validators
     @field_validator("log_level", mode="before")

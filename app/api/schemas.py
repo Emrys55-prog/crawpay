@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, StringConstraints
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, StrictInt, StringConstraints
 
 # No control characters: these strings end up in emails and logs.
 Name = Annotated[str, StringConstraints(min_length=1, max_length=150, pattern=r"^[^\x00-\x1f\x7f]+$")]
@@ -147,3 +147,13 @@ class ClientUpdateIn(_Strict):
 class RotateSecretIn(_Strict):
     # Required on purpose: whoever rotates must say whether the old secret may live on.
     keep_old_secret: StrictBool
+
+
+class StkPushIn(_Strict):
+    phone: Phone
+    amount: StrictInt = Field(ge=1, le=250_000)  # whole shillings
+    merchant_reference: Annotated[str, StringConstraints(min_length=1, max_length=100,
+                                                         pattern=r"^[^\x00-\x1f\x7f]+$")]
+    account_reference: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9]{1,12}$")] = "Payment"
+    description: Annotated[str, StringConstraints(min_length=1, max_length=13,
+                                                  pattern=r"^[^\x00-\x1f\x7f]+$")] = "Payment"

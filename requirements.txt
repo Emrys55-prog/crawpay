@@ -10,6 +10,7 @@ PyMySQL==1.2.4
 cryptography==50.0.2   # PyMySQL needs it for MySQL 8 caching_sha2_password logins
 PyNaCl==1.6.2          # libsodium: same XChaCha20-Poly1305 as the PHP version
 alembic==1.20.1
+httpx2==2.16.2          # calls to Safaricom Daraja
 pwdlib[argon2]==0.4.2
 pyotp==2.9.0
 email-validator==2.3.0

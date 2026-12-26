@@ -147,6 +147,7 @@ def erase(db: Session, organization_id: int) -> None:
         run(db, f"DELETE t FROM {table} t JOIN users u ON u.id = t.user_id WHERE u.organization_id = :o", o=o)
     run(db, "DELETE FROM recovery_requests WHERE organization_id = :o", o=o)
     run(db, "DELETE FROM organization_credentials WHERE organization_id = :o", o=o)
+    run(db, "DELETE FROM daraja_tokens WHERE organization_id = :o", o=o)
     run(db, "UPDATE merchant_webhooks SET is_active = 0, url = 'erased', signing_secret_enc = 'erased'"
             " WHERE organization_id = :o", o=o)
     run(db, "UPDATE clients SET status = 'disabled', api_secret_hash = 'erased', website_url = NULL,"

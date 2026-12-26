@@ -20,6 +20,7 @@ from app.core.logging_setup import configure_logging
 from app.core.middleware import RequestContextMiddleware, SecurityHeadersMiddleware
 from app.core.static import mount_assets
 from app.services.mail import Mailer
+from app.services.mpesa.daraja import DarajaClient
 from app.services.organizations import worker
 
 
@@ -41,6 +42,7 @@ async def _lifespan(app: FastAPI):
     yield
     if task:
         task.cancel()
+    app.state.daraja.close()
 
 
 def create_app(settings: Settings | None = None, *, setup_logging: bool = True) -> FastAPI:
@@ -68,6 +70,7 @@ def create_app(settings: Settings | None = None, *, setup_logging: bool = True) 
 
     app.state.settings = settings
     app.state.mailer = Mailer(settings)
+    app.state.daraja = DarajaClient(settings.daraja_max_concurrent)
     app.include_router(link_router)
     app.include_router(health_router)
     api = APIRouter(prefix="/api/v1")

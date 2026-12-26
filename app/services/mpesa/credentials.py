@@ -116,6 +116,12 @@ class OrganizationCredentialService:
                 params,
             )
 
+        # A token issued for the old keys must not be reused.
+        self._db.execute(
+            text("DELETE FROM daraja_tokens WHERE organization_id = :o AND environment = :e"),
+            {"o": organization_id, "e": environment},
+        )
+
         # The route records the audit entry, in the same transaction. It never includes a secret.
 
     # ------------------------------------------------------------------- read
