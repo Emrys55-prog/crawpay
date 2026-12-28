@@ -16,7 +16,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ENV_FILE = PROJECT_ROOT / ".env"
+# Each deployment has its own file: set APP_ENV_FILE=.env.live to run the live one from the same folder.
+ENV_FILE = PROJECT_ROOT / os.environ.get("APP_ENV_FILE", ".env")
+if "APP_ENV_FILE" in os.environ and not ENV_FILE.is_file():
+    raise RuntimeError(f"APP_ENV_FILE points to a file that does not exist: {ENV_FILE}")
 
 _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
@@ -80,9 +83,14 @@ class Settings(BaseSettings):
     # --- background work (recovery release, deletion start and erase)
     run_scheduler: bool = True
 
+    # --- this deployment. Sandbox and live are two deployments that share nothing but the code.
+    payment_environment: Literal["sandbox", "production"]  # no default on purpose
+    live_app_url: str = ""  # sandbox only: where "Upgrade to live" sends an organization
+    trust_cf_connecting_ip: bool = False  # true only when nothing but your Cloudflare Tunnel can reach the app
+
     # --- Safaricom (deployment-wide only)
     mpesa_callback_base_url: str = ""
-    stk_production_enabled: bool = False  # keep off until Phase 7 can receive the results
+    stk_production_enabled: bool = False  # live deployment only; turn on after the Phase 7 tests
     daraja_max_concurrent: int = Field(10, ge=1, le=100)
 
     # ------------------------------------------------------------------ validators
@@ -104,6 +112,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _production_guard(self) -> Settings:
+        if self.live_app_url and not self.live_app_url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+            raise ValueError("LIVE_APP_URL must start with https://")
         if self.app_env != "production":
             return self
         problems: list[str] = []

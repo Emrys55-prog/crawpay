@@ -32,6 +32,7 @@ def make_settings(tmp_path):
         values = dict(
             app_name="CrawPay",
             app_env="testing",
+            payment_environment="sandbox",
             app_debug=False,
             app_url="http://testserver",
             allowed_hosts="testserver",

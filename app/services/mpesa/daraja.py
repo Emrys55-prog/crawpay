@@ -8,6 +8,7 @@ when nothing left this server. Everything unclear is UNKNOWN, because the custom
 from __future__ import annotations
 
 import base64
+import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,7 @@ import httpx2
 HOSTS = {"sandbox": "https://sandbox.safaricom.co.ke", "production": "https://api.safaricom.co.ke"}
 TOKEN_PATH = "/oauth/v1/generate"
 PUSH_PATH = "/mpesa/stkpush/v1/processrequest"
+QUERY_PATH = "/mpesa/stkpushquery/v1/query"
 # The token timeout stays short: other workers wait on a database lock while one fetches.
 TOKEN_TIMEOUT = httpx2.Timeout(10.0, connect=5.0)
 PUSH_TIMEOUT = httpx2.Timeout(30.0, connect=5.0)
@@ -89,6 +91,39 @@ def classify(response: httpx2.Response) -> Reply:
     return Reply(UNKNOWN, error, message)
 
 
+@dataclass(frozen=True)
+class QueryReply:
+    """kind: result (code is set) | pending | throttled | token_rejected | error"""
+    kind: str
+    code: int | None = None
+    message: str | None = None
+
+
+def as_code(value: object) -> int | None:
+    """Daraja sends result codes as numbers in callbacks and as text in queries."""
+    text = str(value).strip()
+    return int(text) if not isinstance(value, bool) and re.fullmatch(r"-?\d{1,9}", text) else None
+
+
+def classify_query(response: httpx2.Response) -> QueryReply:
+    data, status = _body(response), response.status_code
+    error, message = _text(data.get("errorCode"), 20), _text(data.get("errorMessage"), 255)
+    if error in _TOKEN_CODES or status == 401:
+        return QueryReply("token_rejected")
+    if status == 429 or error == "500.003.02" or "spike arrest" in (message or "").lower():
+        return QueryReply("throttled")
+    if status == 200 and str(data.get("ResponseCode")) == "0":
+        code, description = as_code(data.get("ResultCode")), _text(data.get("ResultDesc"), 255)
+        if code == 4999:
+            return QueryReply("pending", code, description)
+        if code is not None:
+            return QueryReply("result", code, description)
+    # 500.001.1001 is used both for "still processing" and for other trouble: never a verdict.
+    if error == "500.001.1001":
+        return QueryReply("pending", message=message)
+    return QueryReply("error", message=message)
+
+
 class DarajaClient:
     def __init__(self, max_concurrent: int = 10, transport: httpx2.BaseTransport | None = None) -> None:
         # Redirects off and certificate checks on (the defaults are spelled out on purpose).
@@ -114,6 +149,14 @@ class DarajaClient:
         except (TypeError, ValueError):
             lifetime = 3599
         return token, max(60, min(lifetime, 3600))
+
+    def stk_query(self, environment: str, token: str, payload: dict) -> QueryReply:
+        try:
+            response = self._http.post(HOSTS[environment] + QUERY_PATH, json=payload,
+                                       headers={"Authorization": f"Bearer {token}"}, timeout=PUSH_TIMEOUT)
+        except httpx2.HTTPError:
+            return QueryReply("error", message="No answer from Safaricom.")
+        return classify_query(response)
 
     def stk_push(self, environment: str, token: str, payload: dict) -> Reply:
         try:

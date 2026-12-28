@@ -12,7 +12,7 @@ from app.api.security import Principal, client_ip, require_platform, settings_of
 from app.db.session import get_db
 from app.services.auth import audit
 from app.services.mail import Mail, link
-from app.services.organizations import deletion, notices, recovery, registry
+from app.services.organizations import deletion, live_requests, notices, recovery, registry
 
 router = APIRouter(prefix="/platform", tags=["platform"])
 
@@ -150,4 +150,33 @@ def reject_deletion(request_id: int, body: ReasonIn, request: Request, tasks: Ba
     mails = deletion.reject(db, request_id, p.user_id, body.reason, client_ip(request))
     db.commit()
     tasks.add_task(request.app.state.mailer.send_all, mails)
+    return _ok({})
+
+
+@router.get("/live-requests")
+def live_account_requests(p: Principal = Depends(require_platform("organizations.view")),
+                          db: Session = Depends(get_db)) -> dict:
+    return _ok(live_requests.pending(db))
+
+
+@router.post("/live-requests/{request_id}/approve", status_code=201)
+def approve_live_request(request_id: int, request: Request, tasks: BackgroundTasks,
+                         p: Principal = Depends(require_platform("organizations.create", recent=True)),
+                         db: Session = Depends(get_db)) -> dict:
+    org, email, token = live_requests.approve(db, request_id, p.user_id)
+    _record(db, request, p, "organization.created", org, {"live_request": request_id})
+    db.commit()
+    return _ok({**registry.get(db, org), **_invitation(request, tasks, email, token)})
+
+
+@router.post("/live-requests/{request_id}/reject")
+def reject_live_request(request_id: int, body: ReasonIn, request: Request, tasks: BackgroundTasks,
+                        p: Principal = Depends(require_platform("organizations.create", recent=True)),
+                        db: Session = Depends(get_db)) -> dict:
+    email = live_requests.reject(db, request_id, p.user_id)
+    audit.record(db, "live_request.rejected", user_id=p.user_id, resource_type="live_request",
+                 resource_id=request_id, ip=client_ip(request), details={"reason": body.reason})
+    db.commit()
+    tasks.add_task(request.app.state.mailer.send, Mail(email, "Your live account request",
+                                                        f"Your request was not approved.\n\nReason: {body.reason}"))
     return _ok({})

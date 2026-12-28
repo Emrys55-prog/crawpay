@@ -48,7 +48,7 @@ def parse_basic(header: str | None) -> tuple[str, str] | None:
     return key_id, secret
 
 
-def authenticate(db: Session, header: str | None, ip: str, realm: str) -> Merchant:
+def authenticate(db: Session, header: str | None, ip: str, realm: str, environment: str) -> Merchant:
     """Raises 401, 403 or 429. Commits only its own bookkeeping."""
     parsed = parse_basic(header)
     row = None
@@ -60,7 +60,8 @@ def authenticate(db: Session, header: str | None, ip: str, realm: str) -> Mercha
                   k=parsed[0])
     valid = parsed is not None and credentials.matches(
         parsed[1], row["api_secret_hash"] if row else credentials.NO_SECRET, row["previous_hash"] if row else None)
-    if not (valid and row is not None and row["api_key_id"] == parsed[0]):
+    # A key of the other environment is answered exactly like an unknown key.
+    if not (valid and row is not None and row["api_key_id"] == parsed[0] and row["environment"] == environment):
         raise _refused(db, header, ip, realm, parsed[0] if parsed else None)
     if row["status"] != "active":
         raise AppError(403, "CLIENT_DISABLED", "This client is disabled.")

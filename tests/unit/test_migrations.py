@@ -16,7 +16,7 @@ def cfg():
 
 def test_there_is_exactly_one_head(cfg):
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0005"]
+    assert script.get_heads() == ["0006"]
     assert script.get_revision("0001").down_revision is None
 
 
@@ -33,6 +33,7 @@ def test_the_baseline_changes_nothing_and_cannot_be_downgraded(cfg):
 def test_offline_sql_generation_works_without_a_connection(cfg, monkeypatch, capsys):
     monkeypatch.setenv("DB_DATABASE", "offline_db")
     monkeypatch.setenv("DB_USERNAME", "offline_user")
+    monkeypatch.setenv("PAYMENT_ENVIRONMENT", "sandbox")
     get_settings.cache_clear()
     try:
         command.upgrade(cfg, "0001", sql=True)

@@ -136,4 +136,4 @@ def require_merchant(request: Request, db: Session = Depends(get_db)) -> authent
     if settings.is_production and request.url.scheme != "https":
         raise AppError(403, "HTTPS_REQUIRED", "Use https. Rotate any secret that was sent without it.")
     return authentication.authenticate(db, request.headers.get("authorization"), client_ip(request),
-                                       settings.app_name.replace('"', ""))
+                                       settings.app_name.replace('"', ""), settings.payment_environment)

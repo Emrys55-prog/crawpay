@@ -13,7 +13,7 @@ from app.services.mpesa import daraja, tokens
 from app.services.mpesa.credentials import OrganizationCredentialService
 from app.services.organizations import deletion
 from app.services.payments import stk
-from tests.auth.conftest import _fresh_throttle, app, login, mfa_app, org, world  # noqa: F401
+from tests.auth.conftest import _fresh_throttle, app, deployment, login, mfa_app, org, world  # noqa: F401
 
 URL = "/api/v1/merchant/stk/push"
 CALLBACK_BASE = "https://pay-test.example.invalid"
@@ -105,7 +105,7 @@ def save_credentials(world, organization_id, environment="sandbox", kind="Custom
 def shop(app, org, world, fake):
     save_credentials(world, org.id)
     yield Shop(app, world, org)
-    for table in ("transactions", "stk_requests", "daraja_tokens"):
+    for table in ("callbacks", "transactions", "stk_requests", "daraja_tokens"):
         world.sql(f"DELETE FROM {table} WHERE organization_id = :o", o=org.id)
 
 
@@ -339,12 +339,13 @@ def test_disabled_client_is_refused(shop, fake):
 
 def test_production_is_off_by_default(app, org, world, fake):
     save_credentials(world, org.id, "production")
-    shop = Shop(app, world, org, "production")
-    r = shop.push()
-    assert r.status_code == 403 and code(r) == "PRODUCTION_PAYMENTS_DISABLED" and fake.pushes == []
-    app.state.settings = app.state.settings.model_copy(update={"stk_production_enabled": True})
-    assert shop.push().status_code == 202
-    assert fake.pushes[0][0].startswith("https://api.safaricom.co.ke/")
+    with deployment(app, "production"):
+        shop = Shop(app, world, org, "production")
+        r = shop.push()
+        assert r.status_code == 403 and code(r) == "PRODUCTION_PAYMENTS_DISABLED" and fake.pushes == []
+        app.state.settings = app.state.settings.model_copy(update={"stk_production_enabled": True})
+        assert shop.push().status_code == 202
+        assert fake.pushes[0][0].startswith("https://api.safaricom.co.ke/")
     for table in ("transactions", "stk_requests", "daraja_tokens"):
         world.sql(f"DELETE FROM {table} WHERE organization_id = :o", o=org.id)
 

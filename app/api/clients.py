@@ -7,7 +7,8 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.api.schemas import ClientCreateIn, ClientUpdateIn, RotateSecretIn
-from app.api.security import Principal, client_ip, require
+from app.api.security import Principal, client_ip, require, settings_of
+from app.core.errors import AppError
 from app.db.session import get_db
 from app.services.auth import audit
 from app.services.clients import registry
@@ -39,6 +40,9 @@ def list_clients(status: Literal["active", "disabled"] | None = None,
 def create_client(body: ClientCreateIn, request: Request,
                   p: Principal = Depends(require("clients.create", recent=True)),
                   db: Session = Depends(get_db)) -> dict:
+    if body.environment != settings_of(request).payment_environment:
+        raise AppError(409, "WRONG_ENVIRONMENT",
+                       f"This is the {settings_of(request).payment_environment} site. It creates no other clients.")
     client_id, secret = registry.create(db, p.organization_id, body.name, body.website_url, body.environment)
     _record(db, request, p, "client.created", client_id, {"environment": body.environment})
     db.commit()

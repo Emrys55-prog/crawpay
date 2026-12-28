@@ -1,5 +1,6 @@
 """Phase 3 fixtures: a real app against the DEVELOPMENT database, with throw-away organizations and users."""
 import secrets
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,7 @@ from app.services.auth.db import run
 
 PW = "correct-horse-battery-staple-1"
 FAST = dict(allowed_hosts="testserver", argon2_memory_kib=19456, argon2_time_cost=2, argon2_parallelism=1,
-            csrf_key=SecretStr("test-only-csrf-key-0123456789abcdef-xyz"), app_url="http://testserver")
+            csrf_key=SecretStr("test-only-csrf-key-0123456789abcdef-xyz"), app_url="http://testserver", payment_environment="sandbox")
 
 
 class Client:
@@ -128,6 +129,17 @@ def org(world):
     return SimpleNamespace(id=o, admin_role=admin_role, manager_role=manager_role, viewer_role=viewer_role,
                            admin=world.mkuser(o, [admin_role]), manager=world.mkuser(o, [manager_role]),
                            viewer=world.mkuser(o, [viewer_role]))
+
+
+@contextmanager
+def deployment(app, environment):
+    """Runs the app as the sandbox or the live deployment for the length of the block."""
+    before = app.state.settings
+    app.state.settings = before.model_copy(update={"payment_environment": environment})
+    try:
+        yield
+    finally:
+        app.state.settings = before
 
 
 def login(app, user, password=PW) -> Client:

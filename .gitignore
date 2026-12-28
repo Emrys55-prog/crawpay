@@ -17,3 +17,5 @@ repo_dump.txt
 # local virtual environments
 mpesa-app/
 venv/
+
+.env.live

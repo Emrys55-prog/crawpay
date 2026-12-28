@@ -70,7 +70,7 @@ _VIEW = (
     "SELECT s.id, s.environment, s.merchant_reference, s.phone, s.amount, s.account_reference,"
     f" IF(s.status = 'INITIATED' AND s.created_at < NOW() - INTERVAL {STALE_SECONDS} SECOND, 'UNKNOWN', s.status)"
     " AS status, s.request_hash, s.checkout_request_id, s.error_message, s.created_at,"
-    " t.status AS transaction_status, t.result_code, t.result_description"
+    " t.status AS transaction_status, t.result_code, t.result_description, t.outcome_reason, t.receipt_number"
     " FROM stk_requests s LEFT JOIN transactions t ON t.stk_request_id = s.id"
 )
 
@@ -92,6 +92,7 @@ def public(row: dict) -> dict:
         "checkout_request_id": row["checkout_request_id"],
         "result_code": row["result_code"],
         "reason": row["result_description"] or row["error_message"],
+        "outcome_reason": row["outcome_reason"], "receipt_number": row["receipt_number"],
         "created_at": row["created_at"].isoformat() + "Z",
     }
 
@@ -150,7 +151,8 @@ def _record(db: Session, merchant: Merchant, key: str, data: PushInput, encrypti
     request_id = run(
         db, "INSERT INTO stk_requests (organization_id, client_id, environment, merchant_reference,"
             " idempotency_key, request_hash, phone, amount, account_reference, transaction_desc, status,"
-            " callback_token) VALUES (:o, :c, :e, :r, :k, :h, :p, :a, :ar, :d, 'INITIATED', :t)",
+            " callback_token, next_query_at) VALUES (:o, :c, :e, :r, :k, :h, :p, :a, :ar, :d, 'INITIATED', :t,"
+            " NOW() + INTERVAL 60 SECOND)",
         o=merchant.organization_id, c=merchant.client_id, e=merchant.environment, r=data.merchant_reference,
         k=key, h=data.fingerprint(), p=data.phone, a=data.amount, ar=data.account_reference,
         d=data.description, t=hashlib.sha256(token.encode()).hexdigest()).lastrowid
@@ -199,8 +201,10 @@ def _save(db: Session, request_id: int, reply: daraja.Reply) -> None:
                   s=status, co=reply.checkout_request_id, mr=reply.merchant_request_id, rc=reply.code,
                   rd=reply.message if accepted else None, em=error, i=request_id).rowcount
     if updated and status == "FAILED":
-        run(db, "UPDATE transactions SET status = 'FAILED', result_description = :d"
-                " WHERE stk_request_id = :i AND status = 'PENDING'", d=error, i=request_id)
+        reason = {daraja.NOT_SENT: "NOT_SENT", daraja.BUSY: "CUSTOMER_BUSY"}.get(reply.outcome, "REFUSED")
+        run(db, "UPDATE stk_requests SET next_query_at = NULL WHERE id = :i", i=request_id)
+        run(db, "UPDATE transactions SET status = 'FAILED', result_description = :d, outcome_reason = :r"
+                " WHERE stk_request_id = :i AND status = 'PENDING'", d=error, r=reason, i=request_id)
     db.commit()
     if status != "ACCEPTED":
         logger.warning("STK request %s: %s (%s)", request_id, status, reply.code or reply.outcome)
@@ -212,6 +216,8 @@ def initiate(db: Session, settings: Settings, client: daraja.DarajaClient, encry
     if key is None or IDEMPOTENCY_KEY.fullmatch(key) is None:
         raise AppError(400, "IDEMPOTENCY_KEY_REQUIRED",
                        "Send an Idempotency-Key header of 8 to 100 letters, digits, '.', '_' or '-'.")
+    if merchant.environment != settings.payment_environment:  # authentication refuses this first
+        raise AppError(403, "WRONG_ENVIRONMENT", "This key belongs to the other environment.")
     if merchant.environment == "production" and not settings.stk_production_enabled:
         raise AppError(403, "PRODUCTION_PAYMENTS_DISABLED", "Live payments are not switched on yet.")
     base = callback_base(settings)

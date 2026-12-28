@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from app.services.auth import audit
 from app.services.clients import authentication, credentials
 from app.services.organizations import deletion
-from tests.auth.conftest import Client, _fresh_throttle, app, login, mfa_app, org, world  # noqa: F401
+from tests.auth.conftest import Client, _fresh_throttle, app, deployment, login, mfa_app, org, world  # noqa: F401
 from tests.organizations.conftest import root  # noqa: F401
 
 
@@ -54,7 +54,7 @@ def test_create_shows_the_secret_once_and_stores_only_its_hash(app, org, world):
 def test_validation(app, org):
     c = login(app, org.admin)
     make(c, name="Online Store")
-    assert code(c.post("/clients", {"name": "online store", "environment": "production"})) == "NAME_UNAVAILABLE"
+    assert code(c.post("/clients", {"name": "online store", "environment": "sandbox"})) == "NAME_UNAVAILABLE"
     for bad in ({"name": "x", "environment": "live"}, {"name": "x"}, {"environment": "sandbox"},
                 {"name": "a\r\nb", "environment": "sandbox"}, {"name": " ", "environment": "sandbox"},
                 {"name": "x", "environment": "sandbox", "organization_id": 1},
@@ -63,15 +63,18 @@ def test_validation(app, org):
     for url in ("ftp://a.example", "javascript:alert(1)", "https://", "https://u:p@a.example",
                 "https://a.example:99999", "https://[oops", "https://a b.example", "shop.example.com"):
         assert c.post("/clients", {"name": "u", "environment": "sandbox", "website_url": url}).status_code == 422, url
-    r = c.post("/clients", {"name": "p", "environment": "production", "website_url": "http://a.example"})
-    assert code(r) == "HTTPS_REQUIRED"
-    assert make(c, environment="production", website_url="https://a.example")["api_secret"].startswith("sk_live_")
+    with deployment(app, "production"):
+        r = c.post("/clients", {"name": "p", "environment": "production", "website_url": "http://a.example"})
+        assert code(r) == "HTTPS_REQUIRED"
+        assert make(c, environment="production", website_url="https://a.example")["api_secret"].startswith("sk_live_")
     assert make(c, website_url="")["website_url"] is None
 
 
 def test_update_changes_only_name_and_website(app, org):
     c = login(app, org.admin)
-    first, second = make(c, name="One"), make(c, name="Two", environment="production")
+    first = make(c, name="One")
+    with deployment(app, "production"):
+        second = make(c, name="Two", environment="production")
     r = c.patch(f"/clients/{first['id']}", {"name": "Uno", "website_url": "http://a.example"})
     assert r.json()["data"]["name"] == "Uno" and r.json()["data"]["website_url"] == "http://a.example"
     assert c.patch(f"/clients/{first['id']}", {"website_url": None}).json()["data"]["website_url"] is None
@@ -85,7 +88,8 @@ def test_update_changes_only_name_and_website(app, org):
 def test_list_filters_and_pages(app, org):
     c = login(app, org.admin)
     ids = [make(c, name=n)["id"] for n in ("b", "a", "c")]
-    make(c, name="d", environment="production")
+    with deployment(app, "production"):
+        make(c, name="d", environment="production")
     c.post(f"/clients/{ids[0]}/disable")
     data = c.get("/clients?environment=sandbox&per_page=2&page=2").json()["data"]
     assert data["total"] == 3 and [x["name"] for x in data["items"]] == ["c"]

@@ -182,13 +182,16 @@ def test_every_route_is_protected_unless_explicitly_public(app):
                 outside_api.append(path)
                 continue
             checked.add((method, path))
+            # Safaricom's results (named by a secret token) and the live-account form have no login.
+            if (method, path) in {("POST", "/api/v1/callbacks/stk/{token}"), ("POST", "/api/v1/live-requests")}:
+                continue
             if (method, path) not in public:
                 guards = {require_merchant} if path.startswith("/api/v1/merchant/") else {pending_session, current_user}
                 assert depends_on(dependant, guards), f"{method} {path} is unprotected"
     # Guards against this test silently checking nothing.
     assert {("GET", "/api/v1/users"), ("POST", "/api/v1/clients"), ("GET", "/api/v1/merchant/me")} <= checked
     assert public <= checked
-    assert set(outside_api) <= {"/health", "/health/db", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/health/live", "/health/ready", "/favicon.ico", "/link"}, outside_api
+    assert set(outside_api) <= {"/health", "/health/db", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/health/live", "/health/ready", "/favicon.ico", "/link", "/upgrade", "/go-live"}, outside_api
 
 
 def test_the_public_list_is_exactly_login_setup_and_recovery(app):

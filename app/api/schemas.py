@@ -157,3 +157,11 @@ class StkPushIn(_Strict):
     account_reference: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9]{1,12}$")] = "Payment"
     description: Annotated[str, StringConstraints(min_length=1, max_length=13,
                                                   pattern=r"^[^\x00-\x1f\x7f]+$")] = "Payment"
+
+
+class LiveRequestIn(_Strict):
+    organization_name: Name
+    contact_email: EmailStr
+    contact_phone: Phone | None = None
+    admin_name: Name
+    admin_email: EmailStr

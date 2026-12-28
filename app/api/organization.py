@@ -48,9 +48,16 @@ def _masked(service: OrganizationCredentialService, organization_id: int, enviro
     return found
 
 
+def _this_environment(request: Request, environment: str) -> None:
+    if environment != settings_of(request).payment_environment:
+        raise AppError(409, "WRONG_ENVIRONMENT",
+                       f"This is the {settings_of(request).payment_environment} site. It holds no other credentials.")
+
+
 @router.get("/credentials/{environment}")
-def get_credentials(environment: Environment, p: Principal = Depends(require("payments.view")),
+def get_credentials(environment: Environment, request: Request, p: Principal = Depends(require("payments.view")),
                     service: OrganizationCredentialService = Depends(get_credential_service)) -> dict:
+    _this_environment(request, environment)
     return _ok(_masked(service, p.organization_id, environment))
 
 
@@ -59,6 +66,7 @@ def save_credentials(environment: Environment, body: CredentialsIn, request: Req
                      p: Principal = Depends(require("payments.configure", recent=True)),
                      db: Session = Depends(get_db),
                      service: OrganizationCredentialService = Depends(get_credential_service)) -> dict:
+    _this_environment(request, environment)
     try:
         service.save(p.organization_id, environment, created_by=p.user_id, **body.model_dump())
     except IntegrityError:
