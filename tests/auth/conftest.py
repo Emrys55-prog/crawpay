@@ -15,7 +15,8 @@ from app.services.auth.db import run
 
 PW = "correct-horse-battery-staple-1"
 FAST = dict(allowed_hosts="testserver", argon2_memory_kib=19456, argon2_time_cost=2, argon2_parallelism=1,
-            csrf_key=SecretStr("test-only-csrf-key-0123456789abcdef-xyz"), app_url="http://testserver", payment_environment="sandbox")
+            csrf_key=SecretStr("test-only-csrf-key-0123456789abcdef-xyz"), app_url="http://testserver", payment_environment="sandbox",
+            webhook_allow_loopback=False)
 
 
 class Client:

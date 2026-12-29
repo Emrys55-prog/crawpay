@@ -165,3 +165,7 @@ class LiveRequestIn(_Strict):
     contact_phone: Phone | None = None
     admin_name: Name
     admin_email: EmailStr
+
+
+class WebhookIn(_Strict):
+    url: str = Field(min_length=1, max_length=500)

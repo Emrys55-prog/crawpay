@@ -11,6 +11,7 @@ from app.services.mpesa import daraja, tokens
 from app.services.mpesa.credentials import CredentialsNotFoundError, OrganizationCredentialService
 from app.services.payments import results
 from app.services.security.encryption import EncryptionError, EncryptionService
+from app.services.webhooks import events
 
 logger = logging.getLogger("app.payments")
 
@@ -100,6 +101,7 @@ def _apply(db: Session, row: dict, reply: daraja.QueryReply) -> None:
     if (reply.kind != "pending" and row["tx_status"] == "PENDING" and row["outcome_reason"] == "NO_RESPONSE"
             and age >= results.NO_RESPONSE_AFTER):
         run(db, "UPDATE transactions SET status = 'TIMEOUT' WHERE stk_request_id = :i", i=row["id"])
+        events.enqueue(db, row["id"])
     delay = results.next_delay(age)
     if reply.kind == "throttled" or (row["callback_success"] and age < results.NO_RESPONSE_AFTER):
         delay = THROTTLE_SECONDS

@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     stk_production_enabled: bool = False  # live deployment only; turn on after the Phase 7 tests
     daraja_max_concurrent: int = Field(10, ge=1, le=100)
 
+    # --- merchant webhooks
+    webhook_allow_loopback: bool = False  # sandbox development only: allows http://127.0.0.1:<port>
+
     # ------------------------------------------------------------------ validators
     @field_validator("log_level", mode="before")
     @classmethod
@@ -114,6 +117,8 @@ class Settings(BaseSettings):
     def _production_guard(self) -> Settings:
         if self.live_app_url and not self.live_app_url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
             raise ValueError("LIVE_APP_URL must start with https://")
+        if self.webhook_allow_loopback and (self.is_production or self.payment_environment != "sandbox"):
+            raise ValueError("WEBHOOK_ALLOW_LOOPBACK is for sandbox development only")
         if self.app_env != "production":
             return self
         problems: list[str] = []

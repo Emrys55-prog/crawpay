@@ -1,3 +1,4 @@
 -r requirements.txt
 pytest==9.2.0
 # httpx2 (in requirements.txt) is also what Starlette's TestClient uses.
+standardwebhooks==1.0.0  # tests check our signatures against the official library

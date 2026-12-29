@@ -23,6 +23,7 @@ from app.services.clients.authentication import Merchant
 from app.services.mpesa import daraja, tokens
 from app.services.mpesa.credentials import CredentialsNotFoundError, OrganizationCredentialService
 from app.services.security.encryption import EncryptionError, EncryptionService
+from app.services.webhooks import events
 
 logger = logging.getLogger("app.payments")
 
@@ -205,6 +206,7 @@ def _save(db: Session, request_id: int, reply: daraja.Reply) -> None:
         run(db, "UPDATE stk_requests SET next_query_at = NULL WHERE id = :i", i=request_id)
         run(db, "UPDATE transactions SET status = 'FAILED', result_description = :d, outcome_reason = :r"
                 " WHERE stk_request_id = :i AND status = 'PENDING'", d=error, r=reason, i=request_id)
+        events.enqueue(db, request_id)
     db.commit()
     if status != "ACCEPTED":
         logger.warning("STK request %s: %s (%s)", request_id, status, reply.code or reply.outcome)

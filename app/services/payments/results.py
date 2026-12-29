@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.services.auth.db import one, run
+from app.services.webhooks import events
 
 FINAL = {
     1: ("FAILED", "INSUFFICIENT_FUNDS"),
@@ -60,6 +61,7 @@ def _set(db: Session, request_id: int, status: str, reason: str, code: int | Non
     run(db, "UPDATE transactions SET status = :s, outcome_reason = :r, result_code = COALESCE(:c, result_code),"
             " result_description = COALESCE(:d, result_description) WHERE stk_request_id = :i",
         s=status, r=reason, c=code, d=(text or "")[:255] or None, i=request_id)
+    events.enqueue(db, request_id)
 
 
 def apply_failure(db: Session, row: dict, code: int, text: str | None) -> None:
@@ -93,6 +95,7 @@ def apply_success(db: Session, row: dict, text: str | None) -> bool:
         schedule(db, row["id"], None)
         return False
     schedule(db, row["id"], None)
+    events.enqueue(db, row["id"])
     return True
 
 

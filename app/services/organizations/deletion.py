@@ -16,6 +16,7 @@ from app.services.auth import audit
 from app.services.auth.db import one, rows, run
 from app.services.mail import Mail
 from app.services.organizations.notices import to_admins
+from app.services.webhooks import delivery
 
 REQUEST_DAYS, WAIT_HOURS, RESTORE_DAYS = 14, 1, 30
 
@@ -149,8 +150,10 @@ def erase(db: Session, organization_id: int) -> None:
     run(db, "DELETE FROM organization_credentials WHERE organization_id = :o", o=o)
     run(db, "DELETE FROM daraja_tokens WHERE organization_id = :o", o=o)
     run(db, "DELETE FROM live_account_requests WHERE organization_id = :o", o=o)
-    run(db, "UPDATE merchant_webhooks SET is_active = 0, url = 'erased', signing_secret_enc = 'erased'"
+    run(db, "UPDATE merchant_webhooks SET is_active = 0, url = 'erased', signing_secret_enc = 'erased',"
+            " previous_secret_enc = NULL, previous_secret_expires_at = NULL, disabled_reason = 'erased'"
             " WHERE organization_id = :o", o=o)
+    delivery.end(db, "organization_id", o, "webhook_off")
     run(db, "UPDATE clients SET status = 'disabled', api_secret_hash = 'erased', website_url = NULL,"
         " previous_secret_hash = NULL, previous_secret_expires_at = NULL"
             " WHERE organization_id = :o", o=o)
