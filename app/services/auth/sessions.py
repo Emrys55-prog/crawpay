@@ -37,12 +37,20 @@ def create(db: Session, settings: Settings, user_id: int, *, ip: str, user_agent
     return token
 
 
-def load(db: Session, settings: Settings, token: str):
-    """The live session joined to its user and organization, or None. Also slides the idle window."""
+def idle_seconds(settings: Settings, organization_id: int | None) -> int:
+    minutes = settings.session_platform_idle_minutes if organization_id is None else settings.session_idle_minutes
+    return minutes * 60
+
+
+def load(db: Session, settings: Settings, token: str, *, touch: bool = True):
+    """The live session joined to its user and organization, or None.
+
+    With touch, the idle window slides: only requests a person caused should do that."""
     row = one(db,
         "SELECT s.id AS session_id, s.mfa_verified_at, u.id AS user_id, u.organization_id, u.name, u.email, o.status AS org_status,"
         " TIMESTAMPDIFF(SECOND, s.last_activity, NOW()) AS idle,"
-        " TIMESTAMPDIFF(SECOND, s.password_confirmed_at, NOW()) AS confirmed_age"
+        " TIMESTAMPDIFF(SECOND, s.password_confirmed_at, NOW()) AS confirmed_age,"
+        " TIMESTAMPDIFF(SECOND, NOW(), s.expires_at) AS absolute_left"
         " FROM sessions s JOIN users u ON u.id = s.user_id"
         " LEFT JOIN organizations o ON o.id = u.organization_id"
         " WHERE s.id = :id AND s.expires_at > NOW() AND u.status = 'active'"
@@ -50,14 +58,15 @@ def load(db: Session, settings: Settings, token: str):
         id=digest(token))
     if row is None:
         return None
-    limit = settings.session_platform_idle_minutes if row["organization_id"] is None else settings.session_idle_minutes
-    if row["idle"] >= limit * 60:
+    limit = idle_seconds(settings, row["organization_id"])
+    if row["idle"] >= limit:
         run(db, "DELETE FROM sessions WHERE id = :id", id=row["session_id"])
         db.commit()
         return None
-    if row["idle"] >= 60:  # at most one write a minute per session
+    if touch and row["idle"] >= 60:  # at most one write a minute per session
         run(db, "UPDATE sessions SET last_activity = NOW() WHERE id = :id", id=row["session_id"])
         db.commit()
+        row["idle"] = 0
     return row
 
 

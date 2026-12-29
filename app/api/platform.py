@@ -10,6 +10,7 @@ from app.api.schemas import (ConfirmDeletionIn, InviteIn, OrganizationCreateIn, 
                              WrittenRequestIn)
 from app.api.security import Principal, client_ip, require_platform, settings_of
 from app.db.session import get_db
+from app.services.auth.db import rows
 from app.services.auth import audit
 from app.services.mail import Mail, link
 from app.services.organizations import deletion, live_requests, notices, recovery, registry
@@ -35,6 +36,15 @@ def _invitation(request: Request, tasks: BackgroundTasks, email: str, token: str
                 f"{link(settings, 'setup', token)}")
     tasks.add_task(request.app.state.mailer.send, mail)
     return {} if settings.is_production else {"setup_token": token}
+
+
+@router.get("/overview")
+def overview(p: Principal = Depends(require_platform("organizations.view")), db: Session = Depends(get_db)) -> dict:
+    """Counts from the platform's own registry. Nothing here is built from an organization's data."""
+    counts = {r["status"]: r["n"] for r in rows(db, "SELECT status, COUNT(*) AS n FROM organizations GROUP BY status")}
+    return _ok({"organizations": counts, "waiting": {
+        "live_requests": len(live_requests.pending(db)), "recovery": len(recovery.pending(db)),
+        "deletion": len(deletion.waiting(db))}})
 
 
 @router.get("/organizations")

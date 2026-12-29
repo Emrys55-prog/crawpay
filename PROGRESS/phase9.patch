@@ -1,0 +1,1966 @@
+diff --git a/PROGRESS/PHASE8_2.md b/PROGRESS/PHASE8_2.md
+index f6ddd98..634efaf 100644
+--- a/PROGRESS/PHASE8_2.md
++++ b/PROGRESS/PHASE8_2.md
+@@ -26,12 +26,12 @@ python -m scripts.webhook_worker
+ ## Test on your laptop (sandbox, APP_ENV=development)
+ 
+ 1. Add `WEBHOOK_ALLOW_LOOPBACK=true` to `.env`.
+-2. You need a sandbox client's key ID (`ck_test_...`, not the secret).
+-3. `python -m scripts.webhook_setup ck_test_... http://127.0.0.1:9000/webhook` and copy the secret.
++2. Open the dashboard (`/app`), then the client's page. (Phase 9 replaced `scripts/webhook_setup.py`.)
++3. Set the address `http://127.0.0.1:9000/webhook` and copy the signing secret.
+ 4. Terminal A: `python -m scripts.webhook_receiver whsec_...`
+ 5. Terminal B: `python -m scripts.webhook_worker`
+ 6. Terminal C:
+-   - `python -m scripts.webhook_setup ck_test_... --test` prints `OK` in A.
++   - Press **Send test** on the client's page; A prints `OK`.
+    - `python -m scripts.simulate_payment ck_test_...` (also `--outcome failed`, `cancelled`, `late`).
+ 7. Wrong secret: restart A with another value; it says `REJECTED`.
+ 8. Retries: restart A with `--mode 500` (or stop it), simulate a payment, then restart it normally and run
+diff --git a/PROGRESS/PHASE9_2.md b/PROGRESS/PHASE9_2.md
+new file mode 100644
+index 0000000..46ce538
+--- /dev/null
++++ b/PROGRESS/PHASE9_2.md
+@@ -0,0 +1,44 @@
++# Phase 9: dashboards (install and test)
++
++Design: save the Claude doc "MPESA APP — Phase 9 design: dashboards" as `PHASE9_1.md` beside this file.
++All nine decisions are as recommended, and export and the audit log viewer are included.
++
++## Install (against commit decc256)
++
++Back up the database first.
++
++```bash
++git apply --check phase9.patch && git apply phase9.patch
++pip install -r requirements-dev.txt      # adds segno
++alembic upgrade head                     # revision 0008 (one index)
++pytest                                   # expect 406 passed
++```
++
++Run the web app, the payment worker and the webhook worker as before, then open `http://localhost:8000/app`.
++Everyone signs in again once (the cookie has a new name).
++
++## Check by hand
++
++1. As Super Admin: overview, organizations, requests. There is no payments, clients or audit page.
++2. As Client Admin: create a client, set a webhook, send a test.
++   For the local receiver set `WEBHOOK_ALLOW_LOOPBACK=true`, run `python -m scripts.webhook_receiver whsec_...`
++   and `python -m scripts.webhook_worker`; set the setting back to `false` afterwards.
++3. `python -m scripts.simulate_payment mk_test_...` then look at Payments, the detail page and Export CSV.
++4. As a view-only user: no create, export or audit actions.
++5. Idle warning: leave a tab alone. It warns in the last minute (29th minute, 14th for Super Admin).
++6. Sign out in one tab; the others follow within a moment.
++
++## What changed outside the dashboard
++
++- `scripts/webhook_setup.py` is deleted; use the client's page.
++- `POST /users` and `/users/{id}/setup-link` now email the link. In production they no longer return the token.
++- The session cookie is `crawpay_<environment>_session`, SameSite=Strict, and ends with the browser.
++- New routes: `/api/v1/transactions` (list, `/summary`, `/clients`, `/export`, `/{id}`, POST), `/api/v1/audit-log`,
++  `/api/v1/platform/overview`, `/api/v1/auth/session-time`.
++
++## Limits
++
++- Export holds at most 10,000 payments; narrow the dates for more.
++- The pages do not refresh themselves. Use Refresh.
++- A real STK prompt from the dashboard is not tested: it needs Daraja credentials and a tunnel.
++- Browser checks ran in Chromium only, on MariaDB.
+diff --git a/README.md b/README.md
+index c0b01e9..be058de 100644
+--- a/README.md
++++ b/README.md
+@@ -3709,3 +3709,7 @@ The developer should be able to:
+ ---
+ 
+ **End of MPESA APP Project Documentation**
++
++## Dashboard
++
++Open `/app`. Design and install notes: `PROGRESS/PHASE9_1.md` and `PHASE9_2.md`.
+diff --git a/app/api/audit_log.py b/app/api/audit_log.py
+new file mode 100644
+index 0000000..4ef57e7
+--- /dev/null
++++ b/app/api/audit_log.py
+@@ -0,0 +1,40 @@
++"""An organization's own audit trail, read only."""
++from __future__ import annotations
++
++import json
++
++from fastapi import APIRouter, Depends, Query
++from sqlalchemy.orm import Session
++
++from app.api.security import Principal, require
++from app.db.session import get_db
++from app.services.auth.db import rows, scalar
++
++router = APIRouter(prefix="/audit-log", tags=["audit log"])
++
++
++@router.get("")
++def entries(action: str | None = Query(None, max_length=100, pattern=r"^[a-z_.]+$"),
++            page: int = Query(1, ge=1, le=100000), per_page: int = Query(25, ge=1, le=100),
++            p: Principal = Depends(require("audit_logs.view")), db: Session = Depends(get_db)) -> dict:
++    where, params = "a.organization_id = :o", {"o": p.organization_id}
++    if action:  # "user" matches user.created, user.updated, ...
++        where += " AND (a.action = :a OR a.action LIKE :l ESCAPE '!')"
++        params.update(a=action, l=action.replace("_", "!_") + ".%")
++    total = scalar(db, f"SELECT COUNT(*) FROM audit_logs a WHERE {where}", **params)
++    # Someone outside the organization appears as the platform, with no name, email or address.
++    found = rows(db,
++        "SELECT a.id, a.action, a.resource_type, a.resource_id, a.details, a.created_at,"
++        " IF(u.organization_id <=> a.organization_id, u.email, NULL) AS user_email,"
++        " IF(u.id IS NOT NULL AND u.organization_id IS NULL, 1, 0) AS by_platform,"
++        " IF(u.organization_id <=> a.organization_id, a.ip_address, NULL) AS ip_address"
++        f" FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id WHERE {where}"
++        " ORDER BY a.id DESC LIMIT :n OFFSET :k", n=per_page, k=(page - 1) * per_page, **params)
++    for row in found:
++        row["by_platform"] = bool(row["by_platform"])
++        row["created_at"] = row["created_at"].isoformat() + "Z"
++        try:
++            row["details"] = json.loads(row["details"]) if row["details"] else None
++        except ValueError:
++            row["details"] = None
++    return {"success": True, "data": {"items": found, "total": total, "page": page, "per_page": per_page}}
+diff --git a/app/api/auth.py b/app/api/auth.py
+index f047690..c018ef3 100644
+--- a/app/api/auth.py
++++ b/app/api/auth.py
+@@ -1,11 +1,13 @@
+ from __future__ import annotations
+ 
++import segno
+ from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
+ from sqlalchemy.orm import Session
+ 
+ from app.api.schemas import (ChangePasswordIn, LoginIn, MfaVerifyIn, PasswordIn, RecoveryConfirmIn, RecoveryRequestIn,
+                              SetupIn)
+-from app.api.security import (Principal, client_ip, current_user, pending_session, same_origin, settings_of)
++from app.api.security import (Principal, client_ip, current_user, pending_session, quiet_session,
++                              same_origin, settings_of)
+ from app.core.config import Settings
+ from app.core.deps import get_encryption_service
+ from app.core.errors import AppError
+@@ -21,10 +23,10 @@ PUBLIC = (("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/setup-password"
+ BAD_LOGIN = AppError(401, "INVALID_CREDENTIALS", "Incorrect email or password.")
+ 
+ 
+-def _cookie(response: Response, settings: Settings, token: str, *, pending: bool = False) -> None:
+-    seconds = sessions.PENDING_MINUTES * 60 if pending else settings.session_absolute_hours * 3600
+-    response.set_cookie(settings.session_cookie_name, token, max_age=seconds, path="/", httponly=True,
+-                        secure=settings.is_production, samesite="lax")
++def _cookie(response: Response, settings: Settings, token: str) -> None:
++    # No max_age: it goes when the browser closes. The server enforces the idle and absolute limits.
++    response.set_cookie(settings.session_cookie_name, token, path="/", httponly=True,
++                        secure=settings.is_production, samesite="strict")
+ 
+ 
+ def _encryption(request: Request) -> EncryptionService:
+@@ -73,7 +75,7 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
+     audit.record(db, "login.succeeded", user_id=user["id"], organization_id=user["organization_id"], ip=ip)
+     info = _session_info(settings, token, needs, db, user["id"])
+     db.commit()
+-    _cookie(response, settings, token, pending=needs)
++    _cookie(response, settings, token)
+     return _ok(**info)
+ 
+ 
+@@ -87,9 +89,19 @@ def logout(request: Request, response: Response, p: Principal = Depends(pending_
+     return _ok()
+ 
+ 
++@router.get("/session-time")
++def session_time(request: Request, row=Depends(quiet_session)) -> dict:
++    """Seconds left before sign-out. Asking does NOT count as activity."""
++    settings = settings_of(request)
++    idle_left = sessions.idle_seconds(settings, row["organization_id"]) - row["idle"]
++    return _ok(seconds_left=max(0, min(idle_left, row["absolute_left"])), absolute_left=max(0, row["absolute_left"]))
++
++
+ @router.get("/me")
+ def me(request: Request, p: Principal = Depends(pending_session), db: Session = Depends(get_db)) -> dict:
+-    info = _session_info(settings_of(request), p.token, p.mfa_pending, db, p.user_id)
++    settings = settings_of(request)
++    info = _session_info(settings, p.token, p.mfa_pending, db, p.user_id)
++    info["environment"] = settings.payment_environment
+     return _ok(user={"id": p.user_id, "name": p.name, "email": p.email, "organization_id": p.organization_id},
+                permissions=sorted(p.permissions), **info)
+ 
+@@ -157,7 +169,8 @@ def mfa_enrol(request: Request, p: Principal = Depends(pending_session), db: Ses
+     settings = settings_of(request)
+     secret, uri = mfa.enrol(db, _encryption(request), p.user_id, p.email, settings.app_name)
+     db.commit()
+-    return _ok(secret=secret, otpauth_uri=uri)
++    qr = segno.make(uri, error="m").svg_data_uri(scale=4, border=2, light="#fff")  # drawn here, sent nowhere
++    return _ok(secret=secret, otpauth_uri=uri, qr=qr)
+ 
+ 
+ @router.post("/mfa/verify")
+diff --git a/app/api/golive.py b/app/api/golive.py
+index 1cd9d01..63f30b0 100644
+--- a/app/api/golive.py
++++ b/app/api/golive.py
+@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Request
+ from fastapi.responses import HTMLResponse, RedirectResponse
+ from sqlalchemy.orm import Session
+ 
++from app.api.pages import shell
+ from app.api.schemas import LiveRequestIn
+ from app.api.security import client_ip, same_origin, settings_of
+ from app.core.errors import AppError
+@@ -14,23 +15,16 @@ from app.services.organizations import live_requests
+ router = APIRouter()
+ api = APIRouter(tags=["live accounts"])
+ 
+-_PAGE = """<!doctype html>
+-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+-<title>Request a live account</title></head>
+-<body><main><h1>Request a live account</h1>
++_BODY = """<main class="card"><h1>Request a live account</h1>
+ <form id="form">
+-<p><label>Organization name<br><input name="organization_name" required maxlength="150"></label></p>
+-<p><label>Organization email<br><input name="contact_email" type="email" required maxlength="190"></label></p>
+-<p><label>Organization phone (optional)<br><input name="contact_phone" type="tel" maxlength="20"></label></p>
+-<p><label>Administrator name<br><input name="admin_name" required maxlength="150"></label></p>
+-<p><label>Administrator email<br><input name="admin_email" type="email" required maxlength="190"></label></p>
++<p><label>Organization name<input name="organization_name" required maxlength="150"></label></p>
++<p><label>Organization email<input name="contact_email" type="email" required maxlength="190"></label></p>
++<p><label>Organization phone (optional)<input name="contact_phone" type="tel" maxlength="20"></label></p>
++<p><label>Administrator name<input name="admin_name" required maxlength="150"></label></p>
++<p><label>Administrator email<input name="admin_email" type="email" required maxlength="190"></label></p>
+ <p><button type="submit">Send request</button></p>
+ </form>
+-<p id="status" role="status"></p></main>
+-<script src="/assets/golive.js"></script></body></html>"""
+-
+-_HEADERS = {"Content-Security-Policy": "default-src 'none'; script-src 'self'; connect-src 'self'; "
+-                                       "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"}
++<p id="status" role="status"></p></main>"""
+ 
+ 
+ def _live_only(request: Request) -> None:
+@@ -50,7 +44,7 @@ def upgrade(request: Request) -> RedirectResponse:
+ @router.get("/go-live", include_in_schema=False)
+ def go_live_page(request: Request) -> HTMLResponse:
+     _live_only(request)
+-    return HTMLResponse(_PAGE, headers=_HEADERS)
++    return shell(request, "Request a live account", _BODY, "golive.js")
+ 
+ 
+ @api.post("/live-requests", status_code=202, dependencies=[Depends(_live_only), Depends(same_origin)])
+diff --git a/app/api/link.py b/app/api/link.py
+index 5966339..c0eb044 100644
+--- a/app/api/link.py
++++ b/app/api/link.py
+@@ -1,25 +1,17 @@
+-"""The one page that emailed links open, until the dashboard arrives in Phase 9."""
+-from fastapi import APIRouter
++"""The page that emailed setup and recovery links open."""
++from fastapi import APIRouter, Request
+ from fastapi.responses import HTMLResponse
+ 
++from app.api.pages import shell
++
+ router = APIRouter()
+ 
+-_PAGE = """<!doctype html>
+-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+-<title>Account link</title></head>
+-<body><main><h1 id="title">Account link</h1>
+-<p><label id="field" hidden>New password (15 or more characters)<br><input id="password" type="password" autocomplete="new-password"></label></p>
++_BODY = """<main class="card"><h1 id="title">Account link</h1>
++<p><label id="field" hidden>New password (15 or more characters)<input id="password" type="password" autocomplete="new-password"></label></p>
+ <p><button id="go" type="button" hidden></button></p>
+-<p id="status" role="status"></p></main>
+-<script src="/assets/link.js"></script></body></html>"""
+-
+-_HEADERS = {
+-    "Content-Security-Policy": "default-src 'none'; script-src 'self'; connect-src 'self'; "
+-                               "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+-    "Referrer-Policy": "no-referrer",
+-}
++<p id="status" role="status"></p><p><a href="/app">Go to sign in</a></p></main>"""
+ 
+ 
+ @router.get("/link", include_in_schema=False)
+-def link_page() -> HTMLResponse:
+-    return HTMLResponse(_PAGE, headers=_HEADERS)
++def link_page(request: Request) -> HTMLResponse:
++    return shell(request, "Account link", _BODY, "link.js")
+diff --git a/app/api/pages.py b/app/api/pages.py
+new file mode 100644
+index 0000000..692fa0f
+--- /dev/null
++++ b/app/api/pages.py
+@@ -0,0 +1,42 @@
++"""The HTML shells. They hold no data: scripts in /assets read it from /api/v1, where permissions are decided."""
++from __future__ import annotations
++
++from html import escape
++
++from fastapi import APIRouter, Request
++from fastapi.responses import HTMLResponse, RedirectResponse
++
++router = APIRouter()
++
++CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
++       "manifest-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; "
++       "require-trusted-types-for 'script'; trusted-types 'none'")
++
++
++def shell(request: Request, title: str, body: str, script: str) -> HTMLResponse:
++    """Every page: one policy, one stylesheet, no inline script or style."""
++    settings = request.app.state.settings
++    environment = "LIVE" if settings.payment_environment == "production" else "SANDBOX"
++    html = (f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
++            f'<meta name="viewport" content="width=device-width, initial-scale=1">'
++            f'<title>{escape(title)} | {escape(settings.app_name)} {environment}</title>'
++            f'<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">'
++            f'<link rel="stylesheet" href="/assets/app.css"></head>\n'
++            f'<body class="{environment.lower()}"><div class="env">{environment}: '
++            f'{"real money moves here" if environment == "LIVE" else "test payments only"}</div>\n'
++            f'{body}\n<script type="module" src="/assets/{script}"></script></body></html>')
++    return HTMLResponse(html, headers={"Content-Security-Policy": CSP, "Referrer-Policy": "no-referrer"})
++
++
++_APP = ('<div id="app"><main id="view" aria-live="polite"><p>Loading</p></main></div>\n'
++        '<dialog id="dialog"></dialog><noscript><p>This dashboard needs JavaScript.</p></noscript>')
++
++
++@router.get("/", include_in_schema=False)
++def home() -> RedirectResponse:
++    return RedirectResponse("/app", status_code=302)
++
++
++@router.get("/app", include_in_schema=False)
++def dashboard(request: Request) -> HTMLResponse:
++    return shell(request, "Dashboard", _APP, "app.js")
+diff --git a/app/api/platform.py b/app/api/platform.py
+index 0e8c1d9..151e98c 100644
+--- a/app/api/platform.py
++++ b/app/api/platform.py
+@@ -10,6 +10,7 @@ from app.api.schemas import (ConfirmDeletionIn, InviteIn, OrganizationCreateIn,
+                              WrittenRequestIn)
+ from app.api.security import Principal, client_ip, require_platform, settings_of
+ from app.db.session import get_db
++from app.services.auth.db import rows
+ from app.services.auth import audit
+ from app.services.mail import Mail, link
+ from app.services.organizations import deletion, live_requests, notices, recovery, registry
+@@ -37,6 +38,15 @@ def _invitation(request: Request, tasks: BackgroundTasks, email: str, token: str
+     return {} if settings.is_production else {"setup_token": token}
+ 
+ 
++@router.get("/overview")
++def overview(p: Principal = Depends(require_platform("organizations.view")), db: Session = Depends(get_db)) -> dict:
++    """Counts from the platform's own registry. Nothing here is built from an organization's data."""
++    counts = {r["status"]: r["n"] for r in rows(db, "SELECT status, COUNT(*) AS n FROM organizations GROUP BY status")}
++    return _ok({"organizations": counts, "waiting": {
++        "live_requests": len(live_requests.pending(db)), "recovery": len(recovery.pending(db)),
++        "deletion": len(deletion.waiting(db))}})
++
++
+ @router.get("/organizations")
+ def list_organizations(status: Literal["active", "suspended", "pending_deletion", "erased"] | None = None,
+                        q: str | None = Query(None, max_length=150), page: int = Query(1, ge=1, le=100000),
+diff --git a/app/api/schemas.py b/app/api/schemas.py
+index 1ccb2b1..4be175a 100644
+--- a/app/api/schemas.py
++++ b/app/api/schemas.py
+@@ -169,3 +169,11 @@ class LiveRequestIn(_Strict):
+ 
+ class WebhookIn(_Strict):
+     url: str = Field(min_length=1, max_length=500)
++
++
++class DashboardPushIn(_Strict):
++    client_id: StrictInt = Field(ge=1)
++    phone: Phone
++    amount: StrictInt = Field(ge=1, le=250_000)
++    reference: Annotated[str, StringConstraints(min_length=1, max_length=95, pattern=r"^[^\x00-\x1f\x7f]+$")]
++    account_reference: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9]{1,12}$")] = "Payment"
+diff --git a/app/api/security.py b/app/api/security.py
+index 04d2340..06b7ee6 100644
+--- a/app/api/security.py
++++ b/app/api/security.py
+@@ -82,6 +82,16 @@ def pending_session(request: Request, db: Session = Depends(get_db), _=Depends(s
+         confirmed_age=row["confirmed_age"])
+ 
+ 
++def quiet_session(request: Request, db: Session = Depends(get_db)):
++    """A valid session, read without renewing it: for asking how long is left."""
++    settings = settings_of(request)
++    token = request.cookies.get(settings.session_cookie_name)
++    row = sessions.load(db, settings, token, touch=False) if token else None
++    if row is None:
++        raise AppError(401, "UNAUTHENTICATED", "Log in to continue.")
++    return row
++
++
+ def current_user(p: Principal = Depends(pending_session)) -> Principal:
+     if p.mfa_pending:
+         raise AppError(403, "MFA_REQUIRED", "Complete the second factor first.")
+diff --git a/app/api/transactions.py b/app/api/transactions.py
+new file mode 100644
+index 0000000..fa93202
+--- /dev/null
++++ b/app/api/transactions.py
+@@ -0,0 +1,102 @@
++"""Payments for an organization's own users. There is deliberately no platform version of these routes."""
++from __future__ import annotations
++
++from datetime import date
++from typing import Literal
++
++from fastapi import APIRouter, Depends, Header, Query, Request, Response
++from fastapi.responses import JSONResponse
++from sqlalchemy.orm import Session
++
++from app.api.merchant import _encryption
++from app.api.schemas import DashboardPushIn
++from app.api.security import Principal, client_ip, require, settings_of
++from app.core.errors import AppError, error_body
++from app.db.session import get_db
++from app.services.auth import audit
++from app.services.clients import registry
++from app.services.clients.authentication import Merchant
++from app.services.payments import dashboard, stk
++from app.services.security.encryption import EncryptionService
++
++router = APIRouter(prefix="/transactions", tags=["payments"])
++Status = Literal["PENDING", "SUCCESS", "FAILED", "CANCELLED", "TIMEOUT"]
++
++
++def _ok(data) -> dict:
++    return {"success": True, "data": data}
++
++
++def filters(status: Status | None = None, client_id: int | None = Query(None, ge=1),
++            date_from: date | None = Query(None, ge=date(2000, 1, 1), le=date(2100, 1, 1)),
++            date_to: date | None = Query(None, ge=date(2000, 1, 1), le=date(2100, 1, 1)),
++            q: str | None = Query(None, min_length=1, max_length=100)) -> dict:
++    return {"status": status, "client_id": client_id, "date_from": date_from, "date_to": date_to, "q": q}
++
++
++@router.get("")
++def list_transactions(f: dict = Depends(filters), page: int = Query(1, ge=1, le=100000),
++                      per_page: int = Query(25, ge=1, le=100), newest: bool = True,
++                      p: Principal = Depends(require("transactions.view")), db: Session = Depends(get_db)) -> dict:
++    items, total = dashboard.search(db, p.organization_id, page=page, per_page=per_page, newest=newest, **f)
++    return _ok({"items": items, "total": total, "page": page, "per_page": per_page})
++
++
++@router.get("/summary")
++def summary(days: int = Query(7, ge=1, le=90), p: Principal = Depends(require("transactions.view")),
++            db: Session = Depends(get_db)) -> dict:
++    return _ok(dashboard.summary(db, p.organization_id, days))
++
++
++@router.get("/clients")
++def filter_clients(p: Principal = Depends(require("transactions.view")), db: Session = Depends(get_db)) -> dict:
++    """Names only, so that someone without clients.view can still filter and choose."""
++    items, _ = registry.search(db, p.organization_id, status=None, environment=None, page=1, per_page=100)
++    return _ok([{"id": c["id"], "name": c["name"], "status": c["status"]} for c in items])
++
++
++@router.get("/export")
++def export(request: Request, f: dict = Depends(filters),
++           p: Principal = Depends(require("transactions.export", recent=True)),
++           db: Session = Depends(get_db)) -> Response:
++    content, count = dashboard.export_csv(db, p.organization_id, **f)
++    audit.record(db, "transactions.exported", user_id=p.user_id, organization_id=p.organization_id,
++                 ip=client_ip(request), details={"rows": count})
++    db.commit()
++    return Response(content, media_type="text/csv; charset=utf-8", headers={
++        "Content-Disposition": f'attachment; filename="payments-{dashboard.today().isoformat()}.csv"'})
++
++
++@router.post("", status_code=202)
++def send_prompt(body: DashboardPushIn, request: Request,
++                idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
++                p: Principal = Depends(require("payments.initiate")), db: Session = Depends(get_db),
++                encryption: EncryptionService = Depends(_encryption)) -> JSONResponse:
++    """An STK prompt sent by a signed-in user, under one of the organization's clients."""
++    client = registry.get(db, p.organization_id, body.client_id)  # 404 for another organization's
++    if client["status"] != "active":
++        raise AppError(409, "CLIENT_DISABLED", "Enable this client first.")
++    merchant = Merchant(client["id"], p.organization_id, client["environment"], client["name"])
++    data = stk.PushInput(stk.normalise_phone(body.phone), body.amount, "DASH-" + body.reference,
++                         body.account_reference, "Payment")
++    key = "dash-" + idempotency_key if idempotency_key else None
++    row, busy = stk.initiate(db, settings_of(request), request.app.state.daraja, encryption, merchant, key, data)
++    audit.record(db, "payment.initiated", user_id=p.user_id, organization_id=p.organization_id,
++                 resource_type="stk_request", resource_id=row["id"], ip=client_ip(request),
++                 details={"amount": body.amount, "client_id": client["id"]})
++    db.commit()
++    result = stk.public(row)
++    if row["status"] == "FAILED":
++        message = ("The customer already has an M-Pesa prompt open. Try again shortly." if busy
++                   else "The payment prompt was not sent.")
++        return JSONResponse({**error_body("STK_PUSH_FAILED", message), "data": result}, status_code=502)
++    message = ("The outcome is not yet known. Do not send this payment again." if row["status"] == "UNKNOWN"
++               else "Prompt sent. The customer has not paid yet.")
++    return JSONResponse({"success": True, "message": message, "data": result}, status_code=202)
++
++
++# Declared last, so that /summary, /clients and /export are not read as an ID.
++@router.get("/{transaction_id}")
++def get_transaction(transaction_id: int, p: Principal = Depends(require("transactions.view_details")),
++                    db: Session = Depends(get_db)) -> dict:
++    return _ok(dashboard.detail(db, p.organization_id, transaction_id))
+diff --git a/app/api/users.py b/app/api/users.py
+index 28e8276..d34d0c5 100644
+--- a/app/api/users.py
++++ b/app/api/users.py
+@@ -1,19 +1,29 @@
+ from __future__ import annotations
+ 
+-from fastapi import APIRouter, Depends, Request
++from fastapi import APIRouter, BackgroundTasks, Depends, Request
+ from sqlalchemy.exc import IntegrityError
+ from sqlalchemy.orm import Session
+ 
+ from app.api.schemas import RoleIdsIn, UserCreateIn, UserUpdateIn
+-from app.api.security import Principal, client_ip, deny, require
++from app.api.security import Principal, client_ip, deny, require, settings_of
+ from app.core.errors import AppError
+ from app.db.session import get_db
+ from app.services.auth import audit, mfa, rbac, sessions, tokens
+ from app.services.auth.db import one, rows, run
++from app.services.mail import Mail, link
+ 
+ router = APIRouter(prefix="/users", tags=["users"])
+ 
+ 
++def _send_link(request: Request, tasks: BackgroundTasks, email: str, token: str) -> dict:
++    """The link goes to the person it belongs to. In production an administrator never sees it."""
++    settings = settings_of(request)
++    tasks.add_task(request.app.state.mailer.send, Mail(
++        email, "Set your password",
++        f"Use this link within 24 hours to set your password:\n\n{link(settings, 'setup', token)}"))
++    return {} if settings.is_production else {"setup_token": token}
++
++
+ def _fmt(db: Session, u) -> dict:
+     roles = rows(db, "SELECT r.id, r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id"
+                      " WHERE ur.user_id = :u ORDER BY r.name", u=u["id"])
+@@ -62,7 +72,7 @@ def list_users(p: Principal = Depends(require("users.view")), db: Session = Depe
+ 
+ 
+ @router.post("", status_code=201)
+-def create_user(body: UserCreateIn, request: Request, p: Principal = Depends(require("users.create")),
++def create_user(body: UserCreateIn, request: Request, tasks: BackgroundTasks, p: Principal = Depends(require("users.create")),
+                 db: Session = Depends(get_db)) -> dict:
+     if body.role_ids and "roles.assign" not in p.permissions:
+         raise deny(db, request, p, AppError(403, "FORBIDDEN", "You do not have permission to do this."))
+@@ -78,7 +88,7 @@ def create_user(body: UserCreateIn, request: Request, p: Principal = Depends(req
+     audit.record(db, "user.created", user_id=p.user_id, organization_id=p.organization_id,
+                  resource_type="user", resource_id=user_id, ip=client_ip(request))
+     db.commit()
+-    return {"success": True, "data": {"id": user_id, "setup_token": token}}
++    return {"success": True, "data": {"id": user_id, **_send_link(request, tasks, str(body.email).lower(), token)}}
+ 
+ 
+ @router.patch("/{user_id}")
+@@ -127,7 +137,7 @@ def set_roles(user_id: int, body: RoleIdsIn, request: Request,
+ 
+ 
+ @router.post("/{user_id}/setup-link")
+-def new_link(user_id: int, request: Request, p: Principal = Depends(require("users.update", recent=True)),
++def new_link(user_id: int, request: Request, tasks: BackgroundTasks, p: Principal = Depends(require("users.update", recent=True)),
+              db: Session = Depends(get_db)) -> dict:
+     u = _target(db, p, user_id)
+     _not_self(request, db, p, user_id)
+@@ -136,7 +146,7 @@ def new_link(user_id: int, request: Request, p: Principal = Depends(require("use
+     audit.record(db, "user.link_issued", user_id=p.user_id, organization_id=p.organization_id,
+                  resource_type="user", resource_id=user_id, ip=client_ip(request))
+     db.commit()
+-    return {"success": True, "data": {"setup_token": token}}
++    return {"success": True, "data": _send_link(request, tasks, u["email"], token)}
+ 
+ 
+ @router.post("/{user_id}/reset-mfa")
+diff --git a/app/core/config.py b/app/core/config.py
+index d108867..1f97496 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -150,7 +150,9 @@ class Settings(BaseSettings):
+ 
+     @property
+     def session_cookie_name(self) -> str:
+-        return "__Host-crawpay_session" if self.is_production else "crawpay_session"
++        # Named per deployment: browsers do not separate cookies by port, so two local sites would collide.
++        name = f"crawpay_{self.payment_environment}_session"
++        return f"__Host-{name}" if self.is_production else name
+ 
+     @property
+     def log_dir(self) -> Path:
+diff --git a/app/core/middleware.py b/app/core/middleware.py
+index d8e3962..bc07abc 100644
+--- a/app/core/middleware.py
++++ b/app/core/middleware.py
+@@ -119,11 +119,12 @@ class SecurityHeadersMiddleware:
+                 default("Referrer-Policy", "strict-origin-when-cross-origin")
+                 default("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+                 default("Cross-Origin-Opener-Policy", "same-origin")
++                default("Cross-Origin-Resource-Policy", "same-origin")
+                 # API responses must not be stored by browsers or proxies (static assets set their own).
+                 default("Cache-Control", "no-store")
+                 if not csp_exempt:
+                     # The Swagger UI (development only) needs scripts from a CDN, so /docs is exempt.
+-                    # Dashboard HTML pages (Phase 9) will set their own, looser CSP per response.
++                    # HTML pages set their own, looser CSP per response (app/api/pages.py).
+                     default("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+                 if self.hsts:
+                     default("Strict-Transport-Security", "max-age=31536000")
+diff --git a/app/factory.py b/app/factory.py
+index af289e7..d73e640 100644
+--- a/app/factory.py
++++ b/app/factory.py
+@@ -12,7 +12,8 @@ from app import __version__
+ from fastapi import APIRouter
+ from sqlalchemy.orm import Session
+ 
+-from app.api import auth, callbacks, clients, golive, merchant, organization, platform, roles, users, webhooks
++from app.api import (audit_log, auth, callbacks, clients, golive, merchant, organization, pages, platform, roles,
++                     transactions, users, webhooks)
+ from app.api.link import router as link_router
+ from app.api.health import router as health_router
+ from app.core.config import Settings, get_settings
+@@ -80,8 +81,10 @@ def create_app(settings: Settings | None = None, *, setup_logging: bool = True)
+     app.include_router(link_router)
+     app.include_router(health_router)
+     app.include_router(golive.router)
++    app.include_router(pages.router)
+     api = APIRouter(prefix="/api/v1")
+-    for module in (auth, users, roles, platform, organization, clients, merchant, callbacks, webhooks):
++    for module in (auth, users, roles, platform, organization, clients, merchant, callbacks, webhooks, transactions,
++                   audit_log):
+         api.include_router(module.router)
+     api.include_router(golive.api)
+     app.include_router(api)
+diff --git a/app/services/auth/sessions.py b/app/services/auth/sessions.py
+index 17298b9..e0e48fc 100644
+--- a/app/services/auth/sessions.py
++++ b/app/services/auth/sessions.py
+@@ -37,12 +37,20 @@ def create(db: Session, settings: Settings, user_id: int, *, ip: str, user_agent
+     return token
+ 
+ 
+-def load(db: Session, settings: Settings, token: str):
+-    """The live session joined to its user and organization, or None. Also slides the idle window."""
++def idle_seconds(settings: Settings, organization_id: int | None) -> int:
++    minutes = settings.session_platform_idle_minutes if organization_id is None else settings.session_idle_minutes
++    return minutes * 60
++
++
++def load(db: Session, settings: Settings, token: str, *, touch: bool = True):
++    """The live session joined to its user and organization, or None.
++
++    With touch, the idle window slides: only requests a person caused should do that."""
+     row = one(db,
+         "SELECT s.id AS session_id, s.mfa_verified_at, u.id AS user_id, u.organization_id, u.name, u.email, o.status AS org_status,"
+         " TIMESTAMPDIFF(SECOND, s.last_activity, NOW()) AS idle,"
+-        " TIMESTAMPDIFF(SECOND, s.password_confirmed_at, NOW()) AS confirmed_age"
++        " TIMESTAMPDIFF(SECOND, s.password_confirmed_at, NOW()) AS confirmed_age,"
++        " TIMESTAMPDIFF(SECOND, NOW(), s.expires_at) AS absolute_left"
+         " FROM sessions s JOIN users u ON u.id = s.user_id"
+         " LEFT JOIN organizations o ON o.id = u.organization_id"
+         " WHERE s.id = :id AND s.expires_at > NOW() AND u.status = 'active'"
+@@ -50,14 +58,15 @@ def load(db: Session, settings: Settings, token: str):
+         id=digest(token))
+     if row is None:
+         return None
+-    limit = settings.session_platform_idle_minutes if row["organization_id"] is None else settings.session_idle_minutes
+-    if row["idle"] >= limit * 60:
++    limit = idle_seconds(settings, row["organization_id"])
++    if row["idle"] >= limit:
+         run(db, "DELETE FROM sessions WHERE id = :id", id=row["session_id"])
+         db.commit()
+         return None
+-    if row["idle"] >= 60:  # at most one write a minute per session
++    if touch and row["idle"] >= 60:  # at most one write a minute per session
+         run(db, "UPDATE sessions SET last_activity = NOW() WHERE id = :id", id=row["session_id"])
+         db.commit()
++        row["idle"] = 0
+     return row
+ 
+ 
+diff --git a/app/services/payments/dashboard.py b/app/services/payments/dashboard.py
+new file mode 100644
+index 0000000..5dba198
+--- /dev/null
++++ b/app/services/payments/dashboard.py
+@@ -0,0 +1,128 @@
++"""What an organization's own users may read about payments. Every query is scoped by the session's organization."""
++from __future__ import annotations
++
++import csv
++import io
++from datetime import date, datetime, timedelta, timezone
++
++from sqlalchemy.orm import Session
++
++from app.core.errors import AppError
++from app.services.auth.db import one, rows, scalar
++
++EAT = timezone(timedelta(hours=3))  # Kenya has no daylight saving
++EXPORT_LIMIT = 10_000
++STATUSES = ("PENDING", "SUCCESS", "FAILED", "CANCELLED", "TIMEOUT")
++
++_FROM = (" FROM transactions t JOIN clients c ON c.id = t.client_id AND c.organization_id = t.organization_id"
++         " JOIN stk_requests s ON s.id = t.stk_request_id")
++_LIST = ("SELECT t.id, t.client_id, c.name AS client, t.merchant_reference, t.phone, t.amount, t.status,"
++         " t.outcome_reason, t.receipt_number, t.created_at" + _FROM)
++
++
++def mask(phone: str) -> str:
++    return phone[:6] + "***" + phone[-3:]
++
++
++def stamp(value: datetime | None) -> str | None:
++    return value.isoformat() + "Z" if value else None
++
++
++def _public(row: dict) -> dict:
++    return {**row, "phone": mask(row["phone"]), "amount": int(row["amount"]), "created_at": stamp(row["created_at"])}
++
++
++def _utc_start(day: date) -> datetime:
++    """Midnight in Nairobi, as the naive UTC value the database stores."""
++    return datetime(day.year, day.month, day.day, tzinfo=EAT).astimezone(timezone.utc).replace(tzinfo=None)
++
++
++def today() -> date:
++    return datetime.now(EAT).date()
++
++
++def _where(organization_id: int, *, status=None, client_id=None, date_from: date | None = None,
++           date_to: date | None = None, q: str | None = None) -> tuple[str, dict]:
++    where, params = ["t.organization_id = :o"], {"o": organization_id}
++    if status:
++        where.append("t.status = :s")
++        params["s"] = status
++    if client_id:
++        where.append("t.client_id = :c")
++        params["c"] = client_id
++    if date_from and date_to and date_from > date_to:
++        raise AppError(422, "VALIDATION_ERROR", "The start date is after the end date.")
++    if date_from:
++        where.append("t.created_at >= :f")
++        params["f"] = _utc_start(date_from)
++    if date_to:
++        where.append("t.created_at < :u")
++        params["u"] = _utc_start(date_to + timedelta(days=1))
++    if q:  # exact matches only, so the indexes are used
++        ident = int(q) if q.isascii() and q.isdigit() and len(q) < 19 else 0
++        where.append("(t.receipt_number = :q OR t.merchant_reference = :q OR t.id = :qi)")
++        params.update(q=q, qi=ident)
++    return " WHERE " + " AND ".join(where), params
++
++
++def search(db: Session, organization_id: int, *, page: int, per_page: int, newest: bool, **filters):
++    clause, params = _where(organization_id, **filters)
++    total = scalar(db, "SELECT COUNT(*)" + _FROM + clause, **params)
++    order = "DESC" if newest else "ASC"
++    found = rows(db, f"{_LIST}{clause} ORDER BY t.created_at {order}, t.id {order} LIMIT :n OFFSET :k",
++                 n=per_page, k=(page - 1) * per_page, **params)
++    return [_public(r) for r in found], total
++
++
++def detail(db: Session, organization_id: int, transaction_id: int) -> dict:
++    row = one(db, "SELECT t.id, t.client_id, c.name AS client, t.merchant_reference, t.phone, t.amount, t.status,"
++                  " t.outcome_reason, t.receipt_number, t.created_at, t.updated_at, t.result_code,"
++                  " t.result_description, t.confirmed_at, s.account_reference, s.transaction_desc AS description,"
++                  " s.status AS request_status, s.checkout_request_id, s.error_message, s.environment"
++                  + _FROM + " WHERE t.id = :i AND t.organization_id = :o", i=transaction_id, o=organization_id)
++    if row is None:
++        raise AppError(404, "NOT_FOUND", "Payment not found.")
++    return {**_public(row), "updated_at": stamp(row["updated_at"]), "confirmed_at": stamp(row["confirmed_at"])}
++
++
++def summary(db: Session, organization_id: int, days: int) -> dict:
++    first = today() - timedelta(days=days - 1)
++    clause, params = _where(organization_id, date_from=first)
++    by_status = {r["status"]: r for r in rows(
++        db, "SELECT t.status, COUNT(*) AS n, SUM(t.amount) AS total FROM transactions t" + clause
++            + " GROUP BY t.status", **params)}
++    daily = {r["day"]: r for r in rows(
++        db, "SELECT DATE(t.created_at + INTERVAL 3 HOUR) AS day, COUNT(*) AS n, SUM(t.amount) AS total"
++            " FROM transactions t" + clause + " AND t.status = 'SUCCESS' GROUP BY day", **params)}
++    series = []
++    for offset in range(days):
++        day = first + timedelta(days=offset)
++        found = daily.get(day)
++        series.append({"date": day.isoformat(), "count": found["n"] if found else 0,
++                       "total": int(found["total"]) if found else 0})
++    return {"days": days,
++            "counts": {s: by_status[s]["n"] if s in by_status else 0 for s in STATUSES},
++            "successful_total": int(by_status["SUCCESS"]["total"]) if "SUCCESS" in by_status else 0,
++            "daily": series}
++
++
++def _cell(value) -> str:
++    """A spreadsheet runs text that starts like a formula; a leading quote stops that."""
++    text = "" if value is None else str(value)
++    return "'" + text if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
++
++
++def export_csv(db: Session, organization_id: int, **filters) -> tuple[str, int]:
++    clause, params = _where(organization_id, **filters)
++    found = rows(db, f"{_LIST}{clause} ORDER BY t.created_at, t.id LIMIT :n", n=EXPORT_LIMIT + 1, **params)
++    if len(found) > EXPORT_LIMIT:
++        raise AppError(422, "EXPORT_TOO_LARGE", f"More than {EXPORT_LIMIT:,} payments match. Narrow the dates.")
++    out = io.StringIO()
++    writer = csv.writer(out)
++    writer.writerow(["id", "created_at_eat", "client", "merchant_reference", "phone", "amount", "status",
++                     "outcome_reason", "receipt_number"])
++    for r in found:
++        when = r["created_at"].replace(tzinfo=timezone.utc).astimezone(EAT).strftime("%Y-%m-%d %H:%M:%S")
++        writer.writerow([_cell(v) for v in (r["id"], when, r["client"], r["merchant_reference"], mask(r["phone"]),
++                                            int(r["amount"]), r["status"], r["outcome_reason"], r["receipt_number"])])
++    return out.getvalue(), len(found)
+diff --git a/database/alembic/versions/2026_12_29_1800-0008_dashboard.py b/database/alembic/versions/2026_12_29_1800-0008_dashboard.py
+new file mode 100644
+index 0000000..4755efd
+--- /dev/null
++++ b/database/alembic/versions/2026_12_29_1800-0008_dashboard.py
+@@ -0,0 +1,33 @@
++"""Phase 9: index for the dashboard's unfiltered payment list
++
++Revision ID: 0008
++Revises: 0007
++Create Date: 2026-12-29 18:00:00
++
++Safe to run again: an index that already exists is skipped.
++"""
++from alembic import context, op
++from sqlalchemy import text
++
++revision = "0008"
++down_revision = "0007"
++branch_labels = None
++depends_on = None
++
++
++def _exists() -> bool:
++    if context.is_offline_mode():
++        return False
++    return bool(op.get_bind().execute(text(
++        "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE()"
++        " AND table_name = 'transactions' AND index_name = 'idx_transactions_org_created'")).scalar())
++
++
++def upgrade() -> None:
++    if not _exists():
++        op.execute("CREATE INDEX idx_transactions_org_created ON transactions (organization_id, created_at)")
++
++
++def downgrade() -> None:
++    if _exists():
++        op.execute("DROP INDEX idx_transactions_org_created ON transactions")
+diff --git a/public/assets/admin.js b/public/assets/admin.js
+new file mode 100644
+index 0000000..cd79f06
+--- /dev/null
++++ b/public/assets/admin.js
+@@ -0,0 +1,210 @@
++// Overview, users, roles, organization, audit log, account, and the Super Admin screens.
++import { api, ask, button, can, confirmThen, el, facts, form, money, notice, pager, state, table, when } from "./core.js";
++
++const reload = () => window.dispatchEvent(new Event("refresh"));
++const after = (promise) => promise.then(reload);
++const link = (data) => notice(data.setup_token
++  ? `Emailed. For testing only: ${location.origin}/link#setup=${data.setup_token}`
++  : "A link to set the password was emailed to them.");
++let auditPage = 1, orgPage = 1, orgSearch = "";
++
++export async function overview() {
++  const s = await api("GET", "/transactions/summary?days=7");
++  const top = Math.max(1, ...s.daily.map((d) => d.total));
++  return [el("h1", {}, "Last 7 days"), el("p", { class: "money" }, money(s.successful_total)),
++    el("p", { class: "muted" }, "Received in successful payments"),
++    facts(Object.entries(s.counts).map(([k, v]) => [k, v])),
++    table(["Day", "Payments", "Amount", ""], s.daily.map((d) => [d.date, d.count, money(d.total),
++      el("meter", { max: top, value: d.total, "aria-label": money(d.total) })]), "")];
++}
++
++export async function platformHome() {
++  const o = await api("GET", "/platform/overview");
++  return [el("h1", {}, "Platform"), el("h2", {}, "Organizations"),
++    facts(Object.entries(o.organizations)), el("h2", {}, "Waiting for you"),
++    facts([["Live account requests", o.waiting.live_requests], ["Recovery requests", o.waiting.recovery],
++      ["Deletion requests", o.waiting.deletion]]), el("p", {}, el("a", { href: "#requests" }, "Open requests"))];
++}
++
++export async function users() {
++  const [list, roles] = await Promise.all([api("GET", "/users"),
++    can("roles.view") ? api("GET", "/roles") : Promise.resolve([])]);
++  const checks = (selected) => roles.map((r) => el("label", { class: "check" },
++    el("input", { type: "checkbox", value: r.id, checked: selected.includes(r.id) }), r.name));
++  const add = () => after(ask("New user", [{ name: "name", label: "Name", required: true, maxlength: 150 },
++    { name: "email", label: "Email", type: "email", required: true },
++    ...(can("roles.assign") ? [{ name: "role", label: "Role", options: [["", "None yet"], ...roles.map((r) => [r.id, r.name])] }] : [])],
++  "Create user", async (v) => {
++    link(await api("POST", "/users", { name: v.name, email: v.email, role_ids: v.role ? [Number(v.role)] : [] }));
++  }));
++  const setRoles = (u) => {
++    const boxes = checks(u.roles.map((r) => r.id));
++    const dialog = el("dialog", { onclose: () => dialog.remove() }, el("h2", {}, "Roles for " + u.name), boxes,
++      el("div", { class: "row" }, button("Save roles", async () => {
++        const ids = boxes.map((b) => b.firstChild).filter((i) => i.checked).map((i) => Number(i.value));
++        await api("PUT", `/users/${u.id}/roles`, { role_ids: ids });
++        dialog.close(); reload();
++      }, ""), button("Cancel", async () => dialog.close())));
++    document.body.append(dialog);
++    dialog.showModal();
++  };
++  const confirmed = (label, question, action) => button(label, () => after(confirmThen(question, label, action)));
++  return [el("h1", {}, "Users"), el("div", { class: "row" }, can("users.create") && button("New user", add, "")),
++    table(["Name", "Email", "Status", "Roles", "Actions"], list.map((u) => {
++      const mine = u.id === state.me.user.id;
++      return [u.name, u.email, u.password_set ? u.status : u.status + ", no password yet", u.roles.map((r) => r.name).join(", "),
++        el("div", { class: "row" },
++          can("users.update") && button("Rename", () => after(ask("Rename", [{ name: "name", label: "Name", value: u.name, required: true }],
++            "Save", (v) => api("PATCH", "/users/" + u.id, v)))),
++          !mine && can("roles.assign") && can("roles.view") && button("Roles", async () => setRoles(u)),
++          !mine && can("users.disable") && can("users.update") && confirmed(u.status === "active" ? "Disable" : "Enable",
++            `${u.status === "active" ? "Disable" : "Enable"} ${u.email}?`,
++            () => api("PATCH", "/users/" + u.id, { status: u.status === "active" ? "disabled" : "active" })),
++          !mine && can("users.update") && button("Send password link", async () => link(await api("POST", `/users/${u.id}/setup-link`))),
++          !mine && can("users.update") && confirmed("Reset authenticator", `Reset the authenticator of ${u.email}?`,
++            () => api("POST", `/users/${u.id}/reset-mfa`)))];
++    }), "No users.")];
++}
++
++export async function roles() {
++  const [list, permissions] = await Promise.all([api("GET", "/roles"), api("GET", "/permissions")]);
++  const editor = el("div");
++  const edit = (role) => {
++    const boxes = permissions.map((p) => el("label", { class: "check" },
++      el("input", { type: "checkbox", value: p.name, checked: role.permissions?.includes(p.name) }), p.description));
++    editor.replaceChildren(el("h2", {}, role.id ? "Edit " + role.name : "New role"),
++      form([{ name: "name", label: "Name", required: true, value: role.name }], "Save role", async (v) => {
++        const body = { name: v.name, permissions: boxes.map((b) => b.firstChild).filter((i) => i.checked).map((i) => i.value) };
++        await (role.id ? api("PATCH", "/roles/" + role.id, body) : api("POST", "/roles", body));
++        reload();
++      }), ...boxes);
++    editor.scrollIntoView();
++  };
++  return [el("h1", {}, "Roles"), el("div", { class: "row" }, can("roles.create") && button("New role", async () => edit({}), "")),
++    table(["Role", "Permissions", "Actions"], list.map((r) => [r.name, (r.permissions || []).length, r.is_system ? "Built in" :
++      el("div", { class: "row" }, can("roles.update") && button("Edit", async () => edit(r)),
++        can("roles.delete") && button("Delete", () => after(confirmThen(`Delete ${r.name}?`, "Delete", () => api("DELETE", "/roles/" + r.id))), "danger"))]),
++    "No roles."), editor];
++}
++
++export async function organization() {
++  const nodes = [el("h1", {}, "Organization")];
++  const environment = state.me.environment;
++  if (can("organization.view")) {
++    const o = await api("GET", "/organization");
++    nodes.push(facts([["Name", o.name], ["Reference", o.reference], ["Contact email", o.contact_email],
++      ["Contact phone", o.contact_phone], ["Status", o.status]]),
++    can("organization.update") && button("Edit contacts", () => after(ask("Contacts", [
++      { name: "contact_email", label: "Email", type: "email", value: o.contact_email, required: true },
++      { name: "contact_phone", label: "Phone", value: o.contact_phone }], "Save", (v) => api("PATCH", "/organization", v)))));
++  }
++  if (can("payments.view")) {
++    const found = await api("GET", "/organization/credentials/" + environment).catch((e) => {
++      if (e.status === 404) return null; throw e; });
++    nodes.push(el("h2", {}, "M-Pesa credentials"), found ? facts([["Shortcode", found.shortcode], ["Till", found.till_number],
++      ["Type", found.transaction_type], ["Consumer key", found.consumer_key_hint], ["Changed", when(found.updated_at)]])
++      : el("p", { class: "muted" }, "None stored for this site yet."));
++    if (can("payments.configure")) {
++      const secret = (name, label) => ({ name, label, type: "password", required: true, autocomplete: "new-password" });
++      nodes.push(button(found ? "Replace credentials" : "Add credentials", () => after(ask("M-Pesa credentials", [
++        { name: "shortcode", label: "Shortcode", required: true }, { name: "till_number", label: "Till or shortcode receiving", required: true },
++        { name: "transaction_type", label: "Type", options: [["CustomerPayBillOnline", "Paybill"], ["CustomerBuyGoodsOnline", "Buy goods"]] },
++        secret("consumer_key", "Consumer key"), secret("consumer_secret", "Consumer secret"), secret("passkey", "Passkey")],
++      "Save credentials", (v) => api("PUT", "/organization/credentials/" + environment, v))), ""));
++    }
++  }
++  if (can("organization.delete")) {
++    // Client Administrators only; the server decides.
++    try {
++      const [recovery, deletion] = await Promise.all([api("GET", "/organization/recovery-requests"), api("GET", "/organization/deletion")]);
++      nodes.push(el("h2", {}, "Account recovery requests"), table(["Email", "State", "Releases", ""], recovery.map((r) => [
++        r.email, r.state, when(r.release_at), button("Cancel request", async () => { await api("POST", `/organization/recovery-requests/${r.id}/cancel`); reload(); }, "danger")]),
++      "None."));
++      const open = deletion && ["requested", "confirmed", "started"].includes(deletion.state);
++      nodes.push(el("h2", {}, "Delete this organization"), open ? facts([["State", deletion.state], ["Erased after", when(deletion.erase_after)]])
++        : el("p", {}, "This starts a written deletion request."),
++      open ? button("Cancel or restore", () => after(confirmThen("Keep this organization?", "Cancel or restore", () => api("DELETE", "/organization/deletion"))))
++        : button("Request deletion", () => after(ask("Request deletion", [{ name: "confirm", label: "Type: delete org", required: true }],
++          "Request deletion", (v) => api("POST", "/organization/deletion", v))), "danger"));
++    } catch (error) { if (error.status !== 403) throw error; }
++  }
++  return nodes;
++}
++
++export async function audit() {
++  const data = await api("GET", "/audit-log?page=" + auditPage);
++  return [el("h1", {}, "Audit log"),
++    table(["When", "Who", "Action", "On", "Details", "Address"], data.items.map((a) => [when(a.created_at),
++      a.by_platform ? "Platform administrator" : a.user_email || "System", a.action,
++      a.resource_type ? `${a.resource_type} ${a.resource_id || ""}` : "", a.details ? JSON.stringify(a.details) : "", a.ip_address || ""]),
++    "Nothing recorded yet."), pager(data, (page) => { auditPage = page; reload(); })];
++}
++
++export async function account(enrol) {
++  return [el("h1", {}, "Account"), facts([["Name", state.me.user.name], ["Email", state.me.user.email]]),
++    el("h2", {}, "Change password"), form([
++      { name: "current_password", label: "Current password", type: "password", required: true },
++      { name: "new_password", label: "New password (15 or more characters)", type: "password", required: true, autocomplete: "new-password" }],
++    "Change password", async (v) => {
++      state.csrf = (await api("POST", "/auth/change-password", v)).csrf_token;
++      notice("Password changed. Other sessions were signed out.");
++    }),
++    el("h2", {}, "Authenticator"), state.me.mfa_enrolled ? el("p", {}, "Set up.") : button("Set up authenticator", enrol, "")];
++}
++
++export async function organizations(id) {
++  if (id) return oneOrganization(id);
++  const data = await api("GET", "/platform/organizations?" + new URLSearchParams(orgSearch ? { q: orgSearch, page: orgPage } : { page: orgPage }));
++  const search = form([{ name: "q", label: "Search by name", value: orgSearch }], "Search", async (v) => { orgSearch = v.q || ""; orgPage = 1; reload(); });
++  const add = () => after(ask("Register organization", [{ name: "name", label: "Organization name", required: true },
++    { name: "contact_email", label: "Organization email", type: "email", required: true },
++    { name: "admin_name", label: "Administrator name", required: true },
++    { name: "admin_email", label: "Administrator email", type: "email", required: true }], "Register",
++  async (v) => link(await api("POST", "/platform/organizations", v))));
++  return [el("h1", {}, "Organizations"), can("organizations.create") && button("Register organization", add, ""), search,
++    table(["Name", "Email", "Status", "Set up"], data.items.map((o) => [el("a", { href: "#orgs/" + o.id }, o.name),
++      o.contact_email, o.status, o.setup_complete ? "Yes" : "Not yet"]), "No organizations match."),
++    pager(data, (page) => { orgPage = page; reload(); })];
++}
++
++async function oneOrganization(id) {
++  const o = await api("GET", "/platform/organizations/" + id);
++  const base = "/platform/organizations/" + id;
++  return [el("p", {}, el("a", { href: "#orgs" }, "All organizations")), el("h1", {}, o.name),
++    facts([["Status", o.status], ["Contact email", o.contact_email], ["Contact phone", o.contact_phone], ["Reference", o.reference],
++      ["Registered", when(o.created_at)]]),
++    el("div", { class: "row" },
++      can("organizations.update") && button("Edit", () => after(ask("Edit organization", [
++        { name: "name", label: "Name", value: o.name, required: true },
++        { name: "contact_email", label: "Email", type: "email", value: o.contact_email, required: true }], "Save", (v) => api("PATCH", base, v)))),
++      can("organizations.suspend") && o.status === "active" && button("Suspend", () => after(ask("Suspend " + o.name,
++        [{ name: "reason", label: "Reason", required: true }], "Suspend", (v) => api("POST", base + "/suspend", v))), "danger"),
++      can("organizations.suspend") && o.status === "suspended" && button("Reactivate", () => after(confirmThen("Reactivate?", "Reactivate",
++        () => api("POST", base + "/reactivate")))),
++      can("organizations.create") && !o.setup_complete && button("Invite administrator", () => ask("Invite administrator", [
++        { name: "name", label: "Name", required: true }, { name: "email", label: "Email", type: "email", required: true }], "Invite",
++      async (v) => link(await api("POST", base + "/admin-invite", v)))))];
++}
++
++export async function requests() {
++  const [live, recovery, deletion] = await Promise.all(["live", "recovery", "deletion"]
++    .map((k) => api("GET", `/platform/${k}-requests`)));
++  const written = { name: "written_reference", label: "Reference of the written request", required: true };
++  const post = (path) => (v) => api("POST", "/platform/" + path, v);
++  const asking = (label, title, fields, path, style) => button(label, () => after(ask(title, fields, label, post(path))), style);
++  return [el("h1", {}, "Requests"), el("h2", {}, "Live accounts"),
++    table(["Organization", "Administrator", "Asked", ""], live.map((r) => [r.organization_name, r.admin_email, when(r.created_at),
++      can("organizations.create") && el("div", { class: "row" },
++        button("Approve", () => after(confirmThen("Create " + r.organization_name + "?", "Approve",
++          async () => link(await api("POST", `/platform/live-requests/${r.id}/approve`))))),
++        asking("Reject", "Reject request", [{ name: "reason", label: "Reason", required: true }], `live-requests/${r.id}/reject`, "danger"))]), "None waiting."),
++    el("h2", {}, "Account recovery"),
++    table(["Organization", "Account", "Asked", ""], recovery.map((r) => [r.organization, r.email, when(r.created_at),
++      can("organizations.update") && asking("Approve", "Approve recovery", [written], `recovery-requests/${r.id}/approve`)]), "None waiting."),
++    el("h2", {}, "Deletion"),
++    table(["Organization", "State", "Asked", ""], deletion.map((r) => [r.organization, r.state, when(r.created_at),
++      can("organizations.confirm_deletion") && r.state === "requested" && el("div", { class: "row" },
++        asking("Confirm", "Confirm deletion", [written, { name: "message", label: "Message to the organization", type: "textarea", required: true }],
++          `deletion-requests/${r.id}/confirm`, "danger"),
++        asking("Reject", "Reject deletion", [{ name: "reason", label: "Reason", required: true }], `deletion-requests/${r.id}/reject`))]), "None waiting.")];
++}
+diff --git a/public/assets/app.css b/public/assets/app.css
+new file mode 100644
+index 0000000..3a06057
+--- /dev/null
++++ b/public/assets/app.css
+@@ -0,0 +1,48 @@
++:root { color-scheme: light; --ink:#10302b; --paper:#fbfcfb; --panel:#fff; --line:#cfdcd8; --soft:#56706a;
++  --act:#0b6b55; --act-ink:#fff; --bad:#a1261b; --sandbox:#f2b632; --live:#8f1d14; }
++@media (prefers-color-scheme: dark) { :root { color-scheme: dark; --ink:#e3efeb; --paper:#0e1a18; --panel:#152421;
++  --line:#2c433e; --soft:#9bb5af; --act:#4fc3a1; --act-ink:#06231c; --bad:#ff9a8f; } }
++* { box-sizing: border-box; }
++[hidden] { display: none !important; }
++body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.5 "Segoe UI", system-ui, sans-serif;
++  font-variant-numeric: tabular-nums; }
++.env { padding:.3rem 1rem; font-weight:700; font-size:.85rem; }
++.sandbox .env { background:repeating-linear-gradient(-45deg, var(--sandbox) 0 18px, #ffd475 18px 36px); color:#241a00; }
++.live .env { background:var(--live); color:#fff; }
++header { display:flex; flex-wrap:wrap; gap:.5rem 1.25rem; align-items:center; padding:.75rem 1rem;
++  border-bottom:2px solid var(--ink); }
++header strong { margin-right:auto; }
++nav { display:flex; flex-wrap:wrap; gap:.25rem 1rem; }
++a { color:var(--act); }
++nav a[aria-current="page"] { font-weight:700; text-decoration-thickness:3px; }
++main { max-width:68rem; margin:0 auto; padding:1.25rem 1rem 4rem; }
++main.card { max-width:30rem; }
++h1 { font-size:1.6rem; margin:.25rem 0 1rem; } h2 { font-size:1.15rem; margin:2rem 0 .5rem; }
++.money { font-size:2.4rem; font-weight:700; margin:0; }
++.muted { color:var(--soft); }
++.row { display:flex; flex-wrap:wrap; gap:.75rem; align-items:end; margin:.75rem 0; }
++label { display:block; font-size:.9rem; margin:.5rem 0; }
++.row label { margin:0; }
++label.check { display:flex; gap:.5rem; align-items:center; margin:.15rem 0; }
++input, select, textarea { display:block; width:100%; font:inherit; color:inherit; background:var(--panel);
++  border:1px solid var(--line); border-radius:4px; padding:.45rem .6rem; }
++input[type=checkbox] { display:inline; width:auto; }
++button { font:inherit; font-weight:600; cursor:pointer; border-radius:4px; padding:.45rem .9rem;
++  border:1px solid var(--act); background:var(--act); color:var(--act-ink); }
++button.plain { background:transparent; color:var(--act); }
++button.danger { border-color:var(--bad); background:transparent; color:var(--bad); }
++button:disabled { opacity:.5; cursor:default; }
++:focus-visible { outline:3px solid var(--sandbox); outline-offset:2px; }
++.scroll { overflow-x:auto; }
++table { width:100%; border-collapse:collapse; }
++th, td { text-align:left; padding:.45rem .75rem .45rem 0; border-bottom:1px solid var(--line); vertical-align:top; }
++td.num, th.num { text-align:right; }
++dl { display:grid; grid-template-columns:max-content 1fr; gap:.3rem 1.25rem; }
++dt { color:var(--soft); } dd { margin:0; overflow-wrap:anywhere; }
++meter { width:100%; min-width:8rem; }
++code { overflow-wrap:anywhere; }
++.secret { border:2px dashed var(--act); padding:1rem; background:var(--panel); }
++.error { color:var(--bad); }
++#banner { position:sticky; top:0; z-index:5; background:var(--sandbox); color:#241a00; padding:.5rem 1rem; }
++dialog { background:var(--panel); color:var(--ink); border:1px solid var(--ink); border-radius:6px; width:min(28rem, 92vw); }
++dialog::backdrop { background:rgb(0 0 0 / .5); }
+diff --git a/public/assets/app.js b/public/assets/app.js
+new file mode 100644
+index 0000000..2c96047
+--- /dev/null
++++ b/public/assets/app.js
+@@ -0,0 +1,153 @@
++import { api, ask, button, can, el, form, notice, state } from "./core.js";
++import { account, audit, organization, organizations, overview, platformHome, requests, roles, users } from "./admin.js";
++import { client, clients, payment, payments } from "./work.js";
++
++const view = document.getElementById("view");
++const root = document.getElementById("app");
++const channel = new BroadcastChannel("session");
++let timer = null;
++
++function show(...nodes) { view.replaceChildren(...nodes.filter(Boolean)); }
++
++function signedOut(message = "") {
++  clearInterval(timer);
++  state.me = state.csrf = null;
++  document.querySelectorAll("dialog").forEach((d) => d.close());
++  root.querySelectorAll("header, #banner").forEach((n) => n.remove());
++  signIn(message);
++}
++state.onSignedOut = () => { if (state.me) signedOut("You were signed out. Sign in again."); };
++channel.onmessage = () => { if (state.me) signedOut("You signed out in another tab."); };
++// A page restored by the Back button must not show what was on it before.
++window.addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
++
++function signIn(message) {
++  show(el("div", {}, el("h1", {}, "Sign in"), message && el("p", {}, message),
++    form([{ name: "email", label: "Email", type: "email", required: true, autocomplete: "username" },
++      { name: "password", label: "Password", type: "password", required: true }], "Sign in", async (v) => {
++      const data = await api("POST", "/auth/login", v);
++      state.csrf = data.csrf_token;
++      await start();
++    }),
++    button("I cannot get into my account", () => ask("Recover your account",
++      [{ name: "email", label: "Email", type: "email", required: true }], "Send recovery email", async (v) => {
++        await api("POST", "/auth/recovery-request", v);
++        notice("If that account can be recovered, we have sent it an email.");
++      }))));
++  view.className = "card";
++}
++
++export async function enrol() {
++  const data = await api("POST", "/auth/mfa/enrol");
++  show(el("h1", {}, "Set up your authenticator"),
++    el("p", {}, "Scan this with your authenticator app, or type the key, then enter the 6 digit code."),
++    el("img", { src: data.qr, alt: "QR code for your authenticator app" }),
++    el("p", {}, el("code", {}, data.secret)),
++    form([{ name: "code", label: "Code", required: true, maxlength: 6, autocomplete: "one-time-code" }], "Confirm", async (v) => {
++      const done = await api("POST", "/auth/mfa/verify", v);
++      state.csrf = done.csrf_token;
++      show(el("h1", {}, "Save your recovery codes"),
++        el("p", {}, "Each works once if you lose your phone. They are shown only now."),
++        el("div", { class: "secret" }, (done.recovery_codes || []).map((c) => el("div", {}, el("code", {}, c)))),
++        button("I have saved them", start, ""));
++    }));
++}
++
++function secondFactor() {
++  const verify = async (v) => {
++    state.csrf = (await api("POST", "/auth/mfa/verify", v)).csrf_token;
++    await start();
++  };
++  show(el("h1", {}, "Second step"),
++    form([{ name: "code", label: "Code from your authenticator", required: true, maxlength: 6, autocomplete: "one-time-code" }], "Verify", verify),
++    el("h2", {}, "Lost your phone?"),
++    form([{ name: "recovery_code", label: "Recovery code", required: true, maxlength: 32 }], "Use recovery code", verify));
++}
++
++const ROUTES = {
++  overview: [() => state.me.user.organization_id ? can("transactions.view") : can("organizations.view"), "Overview",
++    (id) => state.me.user.organization_id ? overview(id) : platformHome()],
++  payments: [() => can("transactions.view"), "Payments", (id) => id ? payment(id) : payments()],
++  clients: [() => can("clients.view"), "Clients", (id) => id ? client(id) : clients()],
++  users: [() => can("users.view"), "Users", users],
++  roles: [() => can("roles.view"), "Roles", roles],
++  organization: [() => state.me.user.organization_id && (can("organization.view") || can("organization.delete")),
++    "Organization", organization],
++  audit: [() => can("audit_logs.view"), "Audit log", audit],
++  orgs: [() => !state.me.user.organization_id && can("organizations.view"), "Organizations", organizations],
++  requests: [() => !state.me.user.organization_id && can("organizations.view"), "Requests", requests],
++  account: [() => true, "Account", () => account(enrol)],
++};
++
++let turn = 0;
++export async function route() {
++  if (!state.me) return;
++  const [name, id] = location.hash.slice(1).split("/");
++  const allowed = Object.keys(ROUTES).filter((k) => ROUTES[k][0]());
++  const current = allowed.includes(name) ? name : allowed[0];
++  root.querySelectorAll("nav a").forEach((a) => {
++    if (a.hash === "#" + current) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
++  });
++  const mine = ++turn;
++  show(el("p", {}, "Loading"));
++  try {
++    const nodes = await ROUTES[current][2](Number(id) || null);
++    if (mine === turn && state.me) show(...nodes);
++  } catch (error) {
++    if (mine === turn && state.me) show(el("p", { class: "error" }, error.message));
++  }
++}
++window.addEventListener("hashchange", route);
++window.addEventListener("refresh", route);
++
++async function signOut() {
++  await api("POST", "/auth/logout");
++  channel.postMessage("out");
++  signedOut("You have signed out.");
++}
++
++// Only what a person does keeps the session alive: asking how long is left does not.
++function watchSession() {
++  clearInterval(timer);
++  const banner = el("div", { id: "banner", role: "alert", hidden: true });
++  root.prepend(banner);
++  const check = async () => {
++    try {
++      const t = await api("GET", "/auth/session-time");
++      banner.hidden = t.seconds_left > 60;
++      const final = t.absolute_left <= 60;
++      banner.replaceChildren(final ? "Your sign-in time is ending. Save your work and sign in again. "
++        : "You will be signed out within a minute. ",
++      final ? "" : button("Stay signed in", async () => { await api("GET", "/auth/me"); banner.hidden = true; }, ""));
++    } catch (error) { /* 401 already signed us out; a network fault is retried */ }
++  };
++  timer = setInterval(check, 20000);
++}
++for (const kind of ["pointerdown", "keydown"]) {
++  document.addEventListener(kind, () => {
++    if (state.me && Date.now() - state.lastRequest > 120000) api("GET", "/auth/me").catch(() => {});
++  });
++}
++
++export async function start() {
++  let me;
++  try {
++    me = await api("GET", "/auth/me");
++  } catch (error) {
++    if (error.status === 401) return signIn("");
++    return show(el("p", { class: "error" }, error.message));
++  }
++  state.csrf = me.csrf_token;
++  if (me.mfa_enrolment_required) return enrol();
++  if (me.mfa_pending) return secondFactor();
++  state.me = me;
++  view.className = "";
++  root.querySelectorAll("header, #banner").forEach((n) => n.remove());
++  root.prepend(el("header", {}, el("strong", {}, me.user.name),
++    el("nav", {}, Object.entries(ROUTES).filter(([, r]) => r[0]()).map(([key, r]) => el("a", { href: "#" + key }, r[1]))),
++    button("Refresh", route), button("Sign out", signOut)));
++  watchSession();
++  await route();
++}
++
++start();
+diff --git a/public/assets/core.js b/public/assets/core.js
+new file mode 100644
+index 0000000..d8fc8e5
+--- /dev/null
++++ b/public/assets/core.js
+@@ -0,0 +1,155 @@
++// Shared helpers. Text from the server only ever reaches the page as text nodes: no innerHTML anywhere.
++export const state = { csrf: null, me: null, onSignedOut: () => {}, lastRequest: Date.now() };
++
++export function el(tag, props = {}, ...children) {
++  const node = document.createElement(tag);
++  for (const [key, value] of Object.entries(props || {})) {
++    if (value === undefined || value === null || value === false) continue;
++    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
++    else if (key === "class") node.className = value;
++    else if (key in node) node[key] = value;
++    else node.setAttribute(key, value);
++  }
++  node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false)
++    .map((c) => (c instanceof Node ? c : String(c))));
++  return node;
++}
++
++export class ApiError extends Error {
++  constructor(status, body) {
++    super(body.message || "Something went wrong. Try again.");
++    this.status = status;
++    this.code = body.error?.code;
++    this.fields = body.error?.details;
++  }
++}
++
++async function send(method, path, body, headers) {
++  const init = { method, headers: { ...headers }, credentials: "same-origin" };
++  if (state.csrf && method !== "GET") init.headers["X-CSRF-Token"] = state.csrf;
++  if (body !== undefined) {
++    init.headers["Content-Type"] = "application/json";
++    init.body = JSON.stringify(body);
++  }
++  if (path !== "/auth/session-time") state.lastRequest = Date.now();  // it does not renew the session
++  return fetch("/api/v1" + path, init);
++}
++
++// Returns the response's data. Asks for the password and repeats once when the server wants it fresh.
++export async function api(method, path, body, { headers, raw, retried } = {}) {
++  const response = await send(method, path, body, headers);
++  if (response.ok && raw) return response;
++  const result = await response.json().catch(() => ({}));
++  if (response.ok) return result.data;
++  const error = new ApiError(response.status, result);
++  if (error.code === "PASSWORD_CONFIRMATION_REQUIRED" && !retried) {
++    await ask("Confirm your password", [{ name: "password", label: "Password", type: "password", required: true }],
++      "Confirm", (v) => api("POST", "/auth/confirm-password", v));
++    return api(method, path, body, { headers, raw, retried: true });
++  }
++  if (response.status === 401 && error.code === "UNAUTHENTICATED") state.onSignedOut();
++  error.data = result.data;
++  throw error;
++}
++
++export function input(f) {
++  let control;
++  if (f.options) {
++    control = el("select", { name: f.name }, f.options.map(([v, t]) => el("option", { value: v }, t)));
++  } else {
++    control = el(f.type === "textarea" ? "textarea" : "input", { name: f.name, required: f.required });
++    if (f.type && f.type !== "textarea") control.type = f.type;
++    if (f.maxlength) control.maxLength = f.maxlength;
++    control.autocomplete = f.autocomplete || (f.type === "password" ? "current-password" : "off");
++  }
++  if (f.value !== undefined && f.value !== null) control.value = f.value;
++  return el("label", {}, f.label, control);
++}
++
++// A form that never navigates: the script sends it, and errors appear under it.
++export function form(fields, submitLabel, action, extra = []) {
++  const message = el("p", { class: "error", role: "alert" });
++  const button = el("button", { type: "submit" }, submitLabel);
++  const node = el("form", {
++    onsubmit: async (event) => {
++      event.preventDefault();
++      button.disabled = true;
++      message.textContent = "";
++      const values = Object.fromEntries(new FormData(node));
++      for (const f of fields) {
++        if (values[f.name] === "" && !f.required) delete values[f.name];
++        else if (f.type === "number") values[f.name] = Number(values[f.name]);
++      }
++      try {
++        await action(values);
++      } catch (error) {
++        const detail = Array.isArray(error.fields) ? " " + error.fields.map((e) => e.message || e.msg).join(" ") : "";
++        message.textContent = error.message + detail;
++      }
++      button.disabled = false;
++    },
++  }, fields.map(input), el("div", { class: "row" }, button, extra), message);
++  return node;
++}
++
++export function ask(title, fields, submitLabel, action) {
++  // A second dialog (password) may open over the first, so each call makes its own.
++  return new Promise((resolve, reject) => {
++    let done = false;
++    const box = el("dialog", { onclose: () => { box.remove(); if (!done) reject(new Error("Cancelled.")); } });
++    box.append(el("h2", {}, title), form(fields, submitLabel, async (v) => {
++      const result = await action(v);
++      done = true;
++      box.close();
++      resolve(result);
++    }, [el("button", { type: "button", class: "plain", onclick: () => box.close() }, "Cancel")]));
++    document.body.append(box);
++    box.showModal();
++  });
++}
++
++export function button(label, action, style = "plain") {
++  const node = el("button", { type: "button", class: style, onclick: async () => {
++    node.disabled = true;
++    try { await action(); } catch (error) { if (error.message !== "Cancelled.") notice(error.message); }
++    node.disabled = false;
++  } }, label);
++  return node;
++}
++
++export function notice(text) {
++  const box = el("dialog", { onclose: () => box.remove() }, el("p", {}, text),
++    el("button", { type: "button", onclick: () => box.close() }, "Close"));
++  document.body.append(box);
++  box.showModal();
++}
++
++export const confirmThen = (question, label, action) => ask(question, [], label, action);
++
++export function table(headings, rows, empty) {
++  if (!rows.length) return el("p", { class: "muted" }, empty);
++  return el("div", { class: "scroll" }, el("table", {},
++    el("thead", {}, el("tr", {}, headings.map((h) => el("th", {}, h)))),
++    el("tbody", {}, rows.map((cells) => el("tr", {}, cells.map((c) => el("td", {}, c)))))));
++}
++
++export const facts = (pairs) => el("dl", {}, pairs.filter(([, v]) => v !== null && v !== undefined && v !== "")
++  .flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]));
++
++export function pager(data, go) {
++  const pages = Math.max(1, Math.ceil(data.total / data.per_page));
++  return el("div", { class: "row" },
++    el("button", { type: "button", class: "plain", disabled: data.page <= 1, onclick: () => go(data.page - 1) }, "Previous"),
++    el("span", { class: "muted" }, `Page ${data.page} of ${pages}, ${data.total} in total`),
++    el("button", { type: "button", class: "plain", disabled: data.page >= pages, onclick: () => go(data.page + 1) }, "Next"));
++}
++
++export const when = (value) => value ? new Date(/Z|\+/.test(value) ? value : value + "Z")
++  .toLocaleString("en-KE", { timeZone: "Africa/Nairobi", dateStyle: "medium", timeStyle: "short" }) : "";
++export const money = (n) => "KSh " + Number(n).toLocaleString("en-KE");
++export const can = (permission) => state.me.permissions.includes(permission);
++
++export function secretBox(label, value) {
++  return el("div", { class: "secret" }, el("p", {}, `${label}. It is shown only now.`), el("code", {}, value),
++    el("div", { class: "row" }, button("Copy", () => navigator.clipboard.writeText(value))));
++}
+diff --git a/public/assets/work.js b/public/assets/work.js
+new file mode 100644
+index 0000000..5d27460
+--- /dev/null
++++ b/public/assets/work.js
+@@ -0,0 +1,153 @@
++// Payments, merchant clients and their webhooks.
++import { api, ask, button, can, confirmThen, el, facts, form, input, money, notice, pager, secretBox, state, table, when } from "./core.js";
++
++const reload = () => window.dispatchEvent(new Event("refresh"));
++const STATUSES = ["PENDING", "SUCCESS", "FAILED", "CANCELLED", "TIMEOUT"];
++const filters = { page: 1 };
++
++function query(extra = {}) {
++  return new URLSearchParams(Object.entries({ ...filters, ...extra }).filter(([, v]) => v !== "" && v !== undefined)).toString();
++}
++
++async function prompt(clients) {
++  // One key per dialog: pressing Send twice cannot prompt the customer twice.
++  const key = crypto.randomUUID();
++  await ask("Send an M-Pesa prompt", [
++    { name: "client_id", label: "Client", options: clients.filter((c) => c.status === "active").map((c) => [c.id, c.name]), required: true },
++    { name: "phone", label: "Customer phone", type: "tel", required: true },
++    { name: "amount", label: "Amount in whole shillings", type: "number", required: true },
++    { name: "reference", label: "Your reference (DASH- is added)", required: true, maxlength: 95 },
++  ], "Send prompt", async (v) => {
++    v.client_id = Number(v.client_id);
++    await api("POST", "/transactions", v, { headers: { "Idempotency-Key": key } });
++  });
++  notice("Prompt sent. The customer has not paid yet; refresh to see the result.");
++  reload();
++}
++
++async function download() {
++  const response = await api("GET", "/transactions/export?" + query({ page: "" }), undefined, { raw: true });
++  const link = el("a", { href: URL.createObjectURL(await response.blob()), download: "payments.csv" });
++  link.click();
++  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
++}
++
++export async function payments() {
++  const [data, clients] = await Promise.all([api("GET", "/transactions?" + query()), api("GET", "/transactions/clients")]);
++  const search = form([
++    { name: "status", label: "Status", options: [["", "Any"], ...STATUSES.map((s) => [s, s])], value: filters.status || "" },
++    { name: "client_id", label: "Client", options: [["", "Any"], ...clients.map((c) => [c.id, c.name])], value: filters.client_id || "" },
++    { name: "date_from", label: "From", type: "date", value: filters.date_from },
++    { name: "date_to", label: "To", type: "date", value: filters.date_to },
++    { name: "q", label: "Receipt, reference or ID", value: filters.q, maxlength: 100 },
++    { name: "newest", label: "Order", options: [["true", "Newest first"], ["false", "Oldest first"]], value: filters.newest || "true" },
++  ], "Search", async (v) => {
++    Object.assign(filters, { status: "", client_id: "", date_from: "", date_to: "", q: "" }, v, { page: 1 });
++    reload();
++  });
++  search.classList.add("row");
++  return [el("h1", {}, "Payments"),
++    el("div", { class: "row" }, can("payments.initiate") && button("Send a prompt", () => prompt(clients), ""),
++      can("transactions.export") && button("Export CSV", download)),
++    search,
++    table(["When", "Client", "Reference", "Phone", "Amount", "Status", "Receipt"], data.items.map((t) => [
++      can("transactions.view_details") ? el("a", { href: "#payments/" + t.id }, when(t.created_at)) : when(t.created_at),
++      t.client, t.merchant_reference, t.phone, money(t.amount), t.status, t.receipt_number || ""]),
++    "No payments match. Clear a filter or send a prompt."),
++    pager(data, (page) => { filters.page = page; reload(); })];
++}
++
++export async function payment(id) {
++  const t = await api("GET", "/transactions/" + id);
++  return [el("p", {}, el("a", { href: "#payments" }, "All payments")), el("h1", {}, money(t.amount) + " " + t.status),
++    facts([["ID", t.id], ["Client", t.client], ["Merchant reference", t.merchant_reference],
++      ["Account reference", t.account_reference], ["Phone", t.phone], ["Receipt", t.receipt_number],
++      ["Request", t.request_status], ["Outcome", t.outcome_reason], ["Result code", t.result_code],
++      ["Safaricom said", t.result_description || t.error_message], ["Checkout request", t.checkout_request_id],
++      ["Started", when(t.created_at)], ["Confirmed", when(t.confirmed_at)], ["Last changed", when(t.updated_at)]])];
++}
++
++export async function clients() {
++  const data = await api("GET", "/clients?per_page=100");
++  const created = el("div");
++  const add = () => ask("New client", [{ name: "name", label: "Name", required: true, maxlength: 150 },
++    { name: "website_url", label: "Website (optional)", maxlength: 255 }], "Create client", async (v) => {
++    const c = await api("POST", "/clients", { ...v, environment: state.me.environment });
++    created.replaceChildren(el("p", {}, "Key ID: ", el("code", {}, c.api_key_id)), secretBox("API secret", c.api_secret));
++  });
++  return [el("h1", {}, "Clients"), el("div", { class: "row" }, can("clients.create") && button("New client", add, "")), created,
++    table(["Name", "Key ID", "Status", "Last used"], data.items.map((c) => [
++      el("a", { href: "#clients/" + c.id }, c.name), el("code", {}, c.api_key_id), c.status, when(c.last_used_at) || "Never"]),
++    "No clients yet. Create one to get an API key.")];
++}
++
++export async function client(id) {
++  const [c, hook] = await Promise.all([api("GET", "/clients/" + id), api("GET", `/clients/${id}/webhook`)]);
++  const base = "/clients/" + id;
++  const shown = el("div");
++  const act = (label, question, path, body, style) => button(label, async () => {
++    await confirmThen(question, label, () => api("POST", base + path, body));
++    reload();
++  }, style);
++  const rotate = (path, what) => button("New " + what, async () => {
++    const result = await ask("New " + what, [{ name: "keep", label: "The old one", options:
++      [["yes", "Keeps working for 24 hours"], ["no", "Stops now"]] }], "Create it",
++    (v) => api("POST", base + path, { keep_old_secret: v.keep === "yes" }));
++    shown.replaceChildren(secretBox("New " + what, result.api_secret || result.signing_secret));
++  });
++  const edit = () => ask("Edit client", [{ name: "name", label: "Name", value: c.name, required: true },
++    { name: "website_url", label: "Website", value: c.website_url }], "Save", (v) => api("PATCH", base, v)).then(reload);
++  const setAddress = () => ask("Webhook address", [{ name: "url", label: "Address", type: "url", required: true,
++    value: hook && hook.url, maxlength: 500 }], "Save and turn on", async (v) => {
++    const saved = await api("PUT", base + "/webhook", v);
++    if (saved.signing_secret) notice("Copy this signing secret now, it is not shown again: " + saved.signing_secret);
++  }).then(reload);
++  const nodes = [el("p", {}, el("a", { href: "#clients" }, "All clients")), el("h1", {}, c.name),
++    facts([["Key ID", c.api_key_id], ["Status", c.status], ["Website", c.website_url], ["Secret changed", when(c.credentials_rotated_at)],
++      ["Old secret works until", when(c.old_secret_expires_at)], ["Last used", when(c.last_used_at)]]),
++    el("div", { class: "row" },
++      can("clients.update") && button("Edit", edit),
++      can("clients.update") && (c.status === "active" ? act("Disable", "Disable this client?", "/disable", undefined, "danger")
++        : act("Enable", "Enable this client?", "/enable")),
++      can("clients.revoke_credentials") && rotate("/rotate-secret", "API secret"),
++      can("clients.revoke_credentials") && c.old_secret_expires_at && act("Stop old secret", "Stop the old secret now?", "/revoke-old-secret", undefined, "danger")),
++    shown, el("h2", {}, "Webhook")];
++  if (!hook) {
++    nodes.push(el("p", { class: "muted" }, "No address yet. Set one to be told when payments finish."),
++      can("clients.update") ? button("Set address", setAddress, "") : "");
++    return nodes;
++  }
++  nodes.push(facts([["Address", hook.url], ["State", hook.is_active ? "On" : "Off"], ["Why it is off", hook.disabled_reason],
++    ["Old secret works until", when(hook.old_secret_expires_at)]]),
++  can("clients.update") && el("div", { class: "row" }, button("Change address", setAddress),
++    hook.is_active ? act("Turn off", "Turn the webhook off?", "/webhook/disable", undefined, "danger")
++      : act("Turn on", "Turn the webhook on?", "/webhook/enable"),
++    rotate("/webhook/rotate-secret", "signing secret"),
++    hook.old_secret_expires_at && act("Stop old signing secret", "Stop the old signing secret now?", "/webhook/revoke-old-secret", undefined, "danger"),
++    hook.is_active && button("Send test", async () => { await api("POST", base + "/webhook/test"); reload(); })),
++  await deliveries(base));
++  return nodes;
++}
++
++async function deliveries(base) {
++  const box = el("div");
++  let status = "", page = 1;
++  const detail = async (d) => {
++    const full = await api("GET", `${base}/webhook/deliveries/${d.id}`);
++    notice(`${full.event}: ${full.status}\n\nSent body: ${full.payload}\n\nAttempts: ` + (full.history.map((a) =>
++      `${when(a.created_at)} ${a.result} ${a.http_status || ""} ${a.duration_ms} ms`).join("; ") || "none yet"));
++  };
++  const draw = async () => {
++    const data = await api("GET", `${base}/webhook/deliveries?page=${page}` + (status ? "&status=" + status : ""));
++    const select = input({ name: "status", label: "Delivery status", value: status,
++      options: [["", "Any"], ...["PENDING", "DELIVERED", "FAILED", "EXHAUSTED"].map((s) => [s, s])] });
++    select.addEventListener("change", (e) => { status = e.target.value; page = 1; draw().catch((x) => notice(x.message)); });
++    box.replaceChildren(select, table(["Event", "Status", "Tries", "Last answer", "Created", ""], data.items.map((d) => [
++      button(d.event, () => detail(d)), d.status, d.attempts, d.last_http_status || d.last_error || "", when(d.created_at),
++      can("clients.update") && ["DELIVERED", "EXHAUSTED"].includes(d.status)
++        ? button("Resend", async () => { await api("POST", `${base}/webhook/deliveries/${d.id}/resend`); await draw(); }) : ""]),
++    "Nothing has been sent yet."), pager(data, (n) => { page = n; draw().catch((x) => notice(x.message)); }));
++  };
++  await draw();
++  return box;
++}
+diff --git a/requirements.txt b/requirements.txt
+index dc00682..9a8dcb2 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -12,5 +12,6 @@ PyNaCl==1.6.2          # libsodium: same XChaCha20-Poly1305 as the PHP version
+ alembic==1.20.1
+ httpx2==2.16.2          # calls to Safaricom Daraja
+ pwdlib[argon2]==0.4.2
++segno==1.6.6
+ pyotp==2.9.0
+ email-validator==2.3.0
+diff --git a/scripts/webhook_setup.py b/scripts/webhook_setup.py
+deleted file mode 100644
+index e8db857..0000000
+--- a/scripts/webhook_setup.py
++++ /dev/null
+@@ -1,54 +0,0 @@
+-"""Sandbox development only: set a client's webhook or send a test without a dashboard (that is Phase 9).
+-
+-    python -m scripts.webhook_setup ck_test_... http://127.0.0.1:9000/webhook    set the address
+-    python -m scripts.webhook_setup ck_test_... --test                            queue a test event
+-    python -m scripts.webhook_setup ck_test_... --rotate                          new secret
+-"""
+-import argparse
+-
+-from sqlalchemy.orm import Session
+-
+-from app.core.config import get_settings
+-from app.core.deps import get_encryption_service
+-from app.core.errors import AppError
+-from app.db.session import get_engine
+-from app.services import deployment
+-from app.services.auth.db import one
+-from app.services.webhooks import endpoints
+-
+-
+-def main() -> None:
+-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+-    parser.add_argument("api_key_id")
+-    parser.add_argument("url", nargs="?")
+-    parser.add_argument("--test", action="store_true")
+-    parser.add_argument("--rotate", action="store_true")
+-    args = parser.parse_args()
+-    settings = get_settings()
+-    if settings.is_production or settings.payment_environment != "sandbox":
+-        raise SystemExit("For sandbox development only.")
+-    with Session(get_engine()) as db:
+-        deployment.claim(db, settings)
+-        client = one(db, "SELECT id, organization_id FROM clients WHERE api_key_id = :k AND environment = 'sandbox'",
+-                     k=args.api_key_id)
+-        if client is None:
+-            raise SystemExit("No sandbox client has that key ID.")
+-        org, cid = client["organization_id"], client["id"]
+-        try:
+-            secret = None
+-            if args.url:
+-                secret = endpoints.save(db, settings, get_encryption_service(), org, cid, args.url)
+-                print("Address saved." + ("" if secret else " The secret is unchanged (--rotate for a new one)."))
+-            if args.rotate:
+-                secret = endpoints.rotate(db, get_encryption_service(), org, cid, True)
+-            if args.test:
+-                print(f"Test queued as delivery {endpoints.send_test(db, org, cid)}.")
+-            db.commit()
+-        except AppError as exc:
+-            raise SystemExit(exc.message) from None
+-    if secret:
+-        print(f"Signing secret (shown once): {secret}")
+-
+-
+-if __name__ == "__main__":
+-    main()
+diff --git a/tests/auth/conftest.py b/tests/auth/conftest.py
+index 9366197..9f55b1f 100644
+--- a/tests/auth/conftest.py
++++ b/tests/auth/conftest.py
+@@ -25,6 +25,14 @@ class Client:
+     def __init__(self, app):
+         self.http = TestClient(app, headers={"Sec-Fetch-Site": "same-origin"})
+         self.csrf = None
++        self.app = app
++
++    def _follow_deployment(self):
++        """deployment() swaps environments under one login; a real browser has one site per cookie."""
++        jar, name = self.http.cookies, self.app.state.settings.session_cookie_name
++        for other, value in [(c.name, c.value) for c in jar.jar]:
++            if other != name and other.endswith("_session") and name not in jar:
++                jar.set(name, value)
+ 
+     def login(self, email, password=PW):
+         r = self.http.post("/api/v1/auth/login", json={"email": email, "password": password})
+@@ -33,6 +41,7 @@ class Client:
+         return r
+ 
+     def call(self, method, path, json=None, csrf=True, **kw):
++        self._follow_deployment()
+         headers = {"X-CSRF-Token": self.csrf} if csrf and self.csrf else {}
+         return self.http.request(method, "/api/v1" + path, json=json, headers=headers, **kw)
+ 
+diff --git a/tests/auth/test_authorization.py b/tests/auth/test_authorization.py
+index 32e174c..d576d92 100644
+--- a/tests/auth/test_authorization.py
++++ b/tests/auth/test_authorization.py
+@@ -2,7 +2,7 @@ import pytest
+ from sqlalchemy import text
+ 
+ from app.api import auth as auth_module
+-from app.api.security import current_user, pending_session, require_merchant
++from app.api.security import current_user, pending_session, require_merchant, quiet_session
+ from fastapi.routing import iter_route_contexts
+ from tests.auth.conftest import PW, Client, login
+ 
+@@ -186,12 +186,12 @@ def test_every_route_is_protected_unless_explicitly_public(app):
+             if (method, path) in {("POST", "/api/v1/callbacks/stk/{token}"), ("POST", "/api/v1/live-requests")}:
+                 continue
+             if (method, path) not in public:
+-                guards = {require_merchant} if path.startswith("/api/v1/merchant/") else {pending_session, current_user}
++                guards = {require_merchant} if path.startswith("/api/v1/merchant/") else {pending_session, current_user, quiet_session}
+                 assert depends_on(dependant, guards), f"{method} {path} is unprotected"
+     # Guards against this test silently checking nothing.
+     assert {("GET", "/api/v1/users"), ("POST", "/api/v1/clients"), ("GET", "/api/v1/merchant/me")} <= checked
+     assert public <= checked
+-    assert set(outside_api) <= {"/health", "/health/db", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/health/live", "/health/ready", "/favicon.ico", "/link", "/upgrade", "/go-live"}, outside_api
++    assert set(outside_api) <= {"/health", "/health/db", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/health/live", "/health/ready", "/favicon.ico", "/link", "/upgrade", "/go-live", "/", "/app"}, outside_api
+ 
+ 
+ def test_the_public_list_is_exactly_login_setup_and_recovery(app):
+diff --git a/tests/auth/test_login_sessions.py b/tests/auth/test_login_sessions.py
+index e56a721..253777a 100644
+--- a/tests/auth/test_login_sessions.py
++++ b/tests/auth/test_login_sessions.py
+@@ -8,8 +8,8 @@ def test_login_sets_a_hardened_cookie_and_stores_only_a_hash(app, org, world):
+     r = c.login(org.admin.email)
+     assert r.status_code == 200 and r.json()["data"]["csrf_token"]
+     header = r.headers["set-cookie"].lower()
+-    assert "httponly" in header and "samesite=lax" in header and "path=/" in header and "domain" not in header
+-    token = c.http.cookies["crawpay_session"]
++    assert "httponly" in header and "samesite=strict" in header and "path=/" in header and "domain" not in header
++    token = c.http.cookies["crawpay_sandbox_session"]
+     assert len(token) >= 40
+     rows = world.sql("SELECT id FROM sessions WHERE user_id = :u", u=org.admin.id).all()
+     assert [r[0] for r in rows] == [hashlib.sha256(token.encode()).hexdigest()]
+@@ -109,9 +109,9 @@ def test_platform_users_have_a_shorter_idle_limit(app, world):
+ 
+ def test_a_token_from_before_login_is_not_reused(app, org, world):
+     c = login(app, org.admin)
+-    before = c.http.cookies["crawpay_session"]
++    before = c.http.cookies["crawpay_sandbox_session"]
+     assert c.login(org.admin.email).status_code == 200
+-    assert c.http.cookies["crawpay_session"] != before
++    assert c.http.cookies["crawpay_sandbox_session"] != before
+     assert world.sql("SELECT COUNT(*) FROM sessions WHERE id = :i", i=hashlib.sha256(before.encode()).hexdigest()).scalar() == 0
+ 
+ 
+diff --git a/tests/auth/test_mfa.py b/tests/auth/test_mfa.py
+index bcf74f2..0afc3a3 100644
+--- a/tests/auth/test_mfa.py
++++ b/tests/auth/test_mfa.py
+@@ -18,12 +18,12 @@ def test_administrators_are_held_at_the_second_factor_until_they_enrol(mfa_app,
+ 
+ def test_enrolment_confirms_with_a_code_issues_recovery_codes_and_rotates_the_token(mfa_app, org, world):
+     c = login(mfa_app, org.admin)
+-    before = c.http.cookies["crawpay_session"]
++    before = c.http.cookies["crawpay_sandbox_session"]
+     secret, r = _enrol(c)
+     assert r.status_code == 200
+     codes = r.json()["data"]["recovery_codes"]
+     assert len(codes) == 10 and len(set(codes)) == 10 and all(len(x) == 32 for x in codes)
+-    assert c.http.cookies["crawpay_session"] != before
++    assert c.http.cookies["crawpay_sandbox_session"] != before
+     c.csrf = r.json()["data"]["csrf_token"]
+     assert c.get("/users").status_code == 200
+     stored = world.sql("SELECT totp_secret_enc FROM user_mfa WHERE user_id = :u", u=org.admin.id).scalar()
+diff --git a/tests/dashboard/__init__.py b/tests/dashboard/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/dashboard/test_dashboard.py b/tests/dashboard/test_dashboard.py
+new file mode 100644
+index 0000000..41ec539
+--- /dev/null
++++ b/tests/dashboard/test_dashboard.py
+@@ -0,0 +1,158 @@
++"""Phase 9: pages, sessions, payments, export, audit log and password links. No test leaves this computer."""
++import secrets
++from pathlib import Path
++
++import pytest
++from sqlalchemy.orm import Session
++
++from app.db.session import get_engine
++from scripts import simulate_payment
++from tests.auth.conftest import Client, _fresh_throttle, app, deployment, login, org, world  # noqa: F401
++from tests.organizations.conftest import outbox, root  # noqa: F401
++
++ASSETS = Path(__file__).parents[2] / "public" / "assets"
++
++
++def data(response, status=200):
++    assert response.status_code == status, response.text
++    return response.json()["data"]
++
++
++@pytest.mark.parametrize("path", ["/app", "/link"])
++def test_pages_send_the_policy_and_contain_nothing_inline(app, path):
++    r = Client(app).http.get(path)
++    csp = r.headers["content-security-policy"]
++    assert r.status_code == 200 and "script-src 'self';" in csp and "form-action 'none'" in csp
++    assert "require-trusted-types-for 'script'" in csp and "unsafe" not in csp
++    assert "<style" not in r.text and " style=" not in r.text and " onclick=" not in r.text
++    assert r.text.count("<script") == 1 and 'src="/assets/' in r.text and "SANDBOX" in r.text
++
++
++def test_scripts_use_no_html_sinks_or_outside_addresses(app):
++    for file in ASSETS.glob("*.js"):
++        code = "\n".join(line.split("//")[0] for line in file.read_text(encoding="utf-8").splitlines())
++        for banned in (".innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "document.write", "https://"):
++            assert banned not in code, (file.name, banned)
++
++
++def idle(world, user, seconds):
++    world.sql("UPDATE sessions SET last_activity = NOW() - INTERVAL :s SECOND WHERE user_id = :u", s=seconds, u=user.id)
++
++
++def test_asking_the_time_left_does_not_renew_the_session(app, org, world):
++    c = login(app, org.admin)
++    idle(world, org.admin, 1200)
++    first = data(c.get("/auth/session-time"))["seconds_left"]
++    assert 590 <= first <= 600 and data(c.get("/auth/session-time"))["seconds_left"] <= first
++    data(c.get("/auth/me"))  # a person's request does renew it
++    assert data(c.get("/auth/session-time"))["seconds_left"] > 1790
++    idle(world, org.admin, 1800)
++    assert c.get("/auth/session-time").status_code == 401
++
++
++def test_super_admin_has_the_shorter_idle_limit(app, root, world):
++    assert data(root.get("/auth/session-time"))["seconds_left"] <= 900
++    idle(world, root.user, 901)
++    assert root.get("/auth/me").status_code == 401
++
++
++def test_cookie_ends_with_the_browser_and_is_named_per_deployment(app, org):
++    c = Client(app)
++    r = c.login(org.admin.email)
++    cookie = r.headers["set-cookie"].lower()
++    assert cookie.startswith("crawpay_sandbox_session=") and "max-age" not in cookie and "samesite=strict" in cookie
++    with deployment(app, "production"):
++        assert c.http.get("/api/v1/auth/me").status_code == 401
++
++
++@pytest.fixture
++def shop(app, org, world):
++    admin = login(app, org.admin)
++    made = data(admin.post("/clients", {"name": "Shop " + secrets.token_hex(3), "environment": "sandbox"}), 201)
++    with Session(get_engine()) as db:
++        ids = []
++        for outcome, amount in (("success", 100), ("failed", 40)):
++            request_id = simulate_payment.create(db, org.id, made["id"], amount, 0)
++            db.commit()
++            simulate_payment.settle(db, request_id, outcome)
++        db.commit()
++    yield admin, made["id"]
++    for table in ("webhook_deliveries", "transactions", "stk_requests"):
++        world.sql(f"DELETE FROM {table} WHERE organization_id = :o", o=org.id)
++
++
++def test_payments_are_listed_masked_and_summed(shop):
++    admin, client_id = shop
++    listed = data(admin.get("/transactions"))
++    assert listed["total"] == 2 and all("***" in t["phone"] for t in listed["items"])
++    one = listed["items"][0]
++    assert data(admin.get(f"/transactions/{one['id']}"))["client_id"] == client_id
++    assert data(admin.get("/transactions?status=SUCCESS"))["total"] == 1
++    assert data(admin.get(f"/transactions?q={one['merchant_reference']}"))["total"] >= 1
++    assert data(admin.get("/transactions?q=nothing"))["total"] == 0
++    summary = data(admin.get("/transactions/summary?days=7"))
++    assert summary["successful_total"] == 100 and len(summary["daily"]) == 7 and summary["daily"][-1]["total"] == 100
++
++
++def test_dates_are_nairobi_days(shop, org, world):
++    admin, _ = shop
++    world.sql("UPDATE transactions SET created_at = '2026-03-04 21:30:00' WHERE organization_id = :o", o=org.id)
++    assert data(admin.get("/transactions?date_from=2026-03-05&date_to=2026-03-05"))["total"] == 2
++    assert data(admin.get("/transactions?date_to=2026-03-04"))["total"] == 0
++
++
++def test_another_organization_and_super_admin_see_nothing(app, shop, world, root):
++    admin, _ = shop
++    payment = data(admin.get("/transactions"))["items"][0]["id"]
++    other, role = world.mkorg()
++    stranger = login(app, world.mkuser(other, [role]))
++    assert data(stranger.get("/transactions"))["total"] == 0
++    assert stranger.get(f"/transactions/{payment}").status_code == 404
++    for path in ("/transactions", f"/transactions/{payment}", "/transactions/summary", "/transactions/export",
++                 "/clients", "/audit-log"):
++        assert root.get(path).status_code == 403, path
++    assert set(data(root.get("/platform/overview"))) == {"organizations", "waiting"}
++
++
++def test_export_and_audit_need_their_permissions(app, shop, org, world):
++    admin, _ = shop
++    viewer = login(app, org.viewer)
++    assert viewer.get("/transactions/export").status_code == 403
++    assert viewer.get("/audit-log").status_code == 403
++    world.sql("UPDATE transactions SET merchant_reference = '=1+1' WHERE organization_id = :o", o=org.id)
++    r = admin.get("/transactions/export")
++    assert r.status_code == 200 and "attachment" in r.headers["content-disposition"]
++    assert "'=1+1" in r.text and "***" in r.text and len(r.text.strip().splitlines()) == 3
++    world.sql("UPDATE sessions SET password_confirmed_at = NOW() - INTERVAL 1 HOUR WHERE user_id = :u", u=org.admin.id)
++    assert admin.get("/transactions/export").json()["error"]["code"] == "PASSWORD_CONFIRMATION_REQUIRED"
++    log = data(admin.get("/audit-log?action=transactions"))
++    assert log["total"] == 1 and log["items"][0]["details"] == {"rows": 2}
++    assert log["items"][0]["user_email"] == org.admin.email
++
++
++def test_dashboard_prompt_is_guarded(app, shop, org, world):
++    admin, client_id = shop
++    body = {"client_id": client_id, "phone": "0712345678", "amount": 5, "reference": "A1"}
++    assert login(app, org.viewer).post("/transactions", body).status_code == 403
++    r = admin.post("/transactions", body)  # no Idempotency-Key
++    assert r.status_code in (400, 503), r.text
++    assert admin.post("/transactions", {**body, "client_id": 999999999}).status_code == 404
++    data(admin.post(f"/clients/{client_id}/disable"))
++    assert admin.post("/transactions", body).json()["error"]["code"] == "CLIENT_DISABLED"
++
++
++def test_password_link_is_emailed_and_hidden_in_production(app, org, outbox, world):
++    admin = login(app, org.admin)
++    email = f"new-{secrets.token_hex(4)}@example.com"
++    settings = app.state.settings
++    app.state.settings = settings.model_copy(update={"app_env": "production"})
++    try:
++        admin.http.cookies.set("__Host-crawpay_sandbox_session", admin.http.cookies["crawpay_sandbox_session"])
++        r = admin.call("POST", "/users", {"name": "New Person", "email": email, "role_ids": []})
++    finally:
++        app.state.settings = settings
++    assert r.status_code == 201 and "setup_token" not in r.text
++    assert outbox.token(email, "setup")
++    user_id = r.json()["data"]["id"]
++    world.users.append(user_id)
++    assert admin.patch(f"/users/{user_id}", {"status": "disabled"}).status_code == 200
+diff --git a/tests/unit/test_migrations.py b/tests/unit/test_migrations.py
+index 544ad6e..9b91f3d 100644
+--- a/tests/unit/test_migrations.py
++++ b/tests/unit/test_migrations.py
+@@ -16,7 +16,7 @@ def cfg():
+ 
+ def test_there_is_exactly_one_head(cfg):
+     script = ScriptDirectory.from_config(cfg)
+-    assert script.get_heads() == ["0007"]
++    assert script.get_heads() == ["0008"]
+     assert script.get_revision("0001").down_revision is None
+ 
+ 

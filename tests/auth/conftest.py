@@ -25,6 +25,14 @@ class Client:
     def __init__(self, app):
         self.http = TestClient(app, headers={"Sec-Fetch-Site": "same-origin"})
         self.csrf = None
+        self.app = app
+
+    def _follow_deployment(self):
+        """deployment() swaps environments under one login; a real browser has one site per cookie."""
+        jar, name = self.http.cookies, self.app.state.settings.session_cookie_name
+        for other, value in [(c.name, c.value) for c in jar.jar]:
+            if other != name and other.endswith("_session") and name not in jar:
+                jar.set(name, value)
 
     def login(self, email, password=PW):
         r = self.http.post("/api/v1/auth/login", json={"email": email, "password": password})
@@ -33,6 +41,7 @@ class Client:
         return r
 
     def call(self, method, path, json=None, csrf=True, **kw):
+        self._follow_deployment()
         headers = {"X-CSRF-Token": self.csrf} if csrf and self.csrf else {}
         return self.http.request(method, "/api/v1" + path, json=json, headers=headers, **kw)
 

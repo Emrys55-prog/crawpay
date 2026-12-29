@@ -119,11 +119,12 @@ class SecurityHeadersMiddleware:
                 default("Referrer-Policy", "strict-origin-when-cross-origin")
                 default("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
                 default("Cross-Origin-Opener-Policy", "same-origin")
+                default("Cross-Origin-Resource-Policy", "same-origin")
                 # API responses must not be stored by browsers or proxies (static assets set their own).
                 default("Cache-Control", "no-store")
                 if not csp_exempt:
                     # The Swagger UI (development only) needs scripts from a CDN, so /docs is exempt.
-                    # Dashboard HTML pages (Phase 9) will set their own, looser CSP per response.
+                    # HTML pages set their own, looser CSP per response (app/api/pages.py).
                     default("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
                 if self.hsts:
                     default("Strict-Transport-Security", "max-age=31536000")

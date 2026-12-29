@@ -3709,3 +3709,7 @@ The developer should be able to:
 ---
 
 **End of MPESA APP Project Documentation**
+
+## Dashboard
+
+Open `/app`. Design and install notes: `PROGRESS/PHASE9_1.md` and `PHASE9_2.md`.

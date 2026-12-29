@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import segno
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from sqlalchemy.orm import Session
 
 from app.api.schemas import (ChangePasswordIn, LoginIn, MfaVerifyIn, PasswordIn, RecoveryConfirmIn, RecoveryRequestIn,
                              SetupIn)
-from app.api.security import (Principal, client_ip, current_user, pending_session, same_origin, settings_of)
+from app.api.security import (Principal, client_ip, current_user, pending_session, quiet_session,
+                              same_origin, settings_of)
 from app.core.config import Settings
 from app.core.deps import get_encryption_service
 from app.core.errors import AppError
@@ -21,10 +23,10 @@ PUBLIC = (("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/setup-password"
 BAD_LOGIN = AppError(401, "INVALID_CREDENTIALS", "Incorrect email or password.")
 
 
-def _cookie(response: Response, settings: Settings, token: str, *, pending: bool = False) -> None:
-    seconds = sessions.PENDING_MINUTES * 60 if pending else settings.session_absolute_hours * 3600
-    response.set_cookie(settings.session_cookie_name, token, max_age=seconds, path="/", httponly=True,
-                        secure=settings.is_production, samesite="lax")
+def _cookie(response: Response, settings: Settings, token: str) -> None:
+    # No max_age: it goes when the browser closes. The server enforces the idle and absolute limits.
+    response.set_cookie(settings.session_cookie_name, token, path="/", httponly=True,
+                        secure=settings.is_production, samesite="strict")
 
 
 def _encryption(request: Request) -> EncryptionService:
@@ -73,7 +75,7 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
     audit.record(db, "login.succeeded", user_id=user["id"], organization_id=user["organization_id"], ip=ip)
     info = _session_info(settings, token, needs, db, user["id"])
     db.commit()
-    _cookie(response, settings, token, pending=needs)
+    _cookie(response, settings, token)
     return _ok(**info)
 
 
@@ -87,9 +89,19 @@ def logout(request: Request, response: Response, p: Principal = Depends(pending_
     return _ok()
 
 
+@router.get("/session-time")
+def session_time(request: Request, row=Depends(quiet_session)) -> dict:
+    """Seconds left before sign-out. Asking does NOT count as activity."""
+    settings = settings_of(request)
+    idle_left = sessions.idle_seconds(settings, row["organization_id"]) - row["idle"]
+    return _ok(seconds_left=max(0, min(idle_left, row["absolute_left"])), absolute_left=max(0, row["absolute_left"]))
+
+
 @router.get("/me")
 def me(request: Request, p: Principal = Depends(pending_session), db: Session = Depends(get_db)) -> dict:
-    info = _session_info(settings_of(request), p.token, p.mfa_pending, db, p.user_id)
+    settings = settings_of(request)
+    info = _session_info(settings, p.token, p.mfa_pending, db, p.user_id)
+    info["environment"] = settings.payment_environment
     return _ok(user={"id": p.user_id, "name": p.name, "email": p.email, "organization_id": p.organization_id},
                permissions=sorted(p.permissions), **info)
 
@@ -157,7 +169,8 @@ def mfa_enrol(request: Request, p: Principal = Depends(pending_session), db: Ses
     settings = settings_of(request)
     secret, uri = mfa.enrol(db, _encryption(request), p.user_id, p.email, settings.app_name)
     db.commit()
-    return _ok(secret=secret, otpauth_uri=uri)
+    qr = segno.make(uri, error="m").svg_data_uri(scale=4, border=2, light="#fff")  # drawn here, sent nowhere
+    return _ok(secret=secret, otpauth_uri=uri, qr=qr)
 
 
 @router.post("/mfa/verify")

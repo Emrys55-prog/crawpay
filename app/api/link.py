@@ -1,25 +1,17 @@
-"""The one page that emailed links open, until the dashboard arrives in Phase 9."""
-from fastapi import APIRouter
+"""The page that emailed setup and recovery links open."""
+from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
+
+from app.api.pages import shell
 
 router = APIRouter()
 
-_PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Account link</title></head>
-<body><main><h1 id="title">Account link</h1>
-<p><label id="field" hidden>New password (15 or more characters)<br><input id="password" type="password" autocomplete="new-password"></label></p>
+_BODY = """<main class="card"><h1 id="title">Account link</h1>
+<p><label id="field" hidden>New password (15 or more characters)<input id="password" type="password" autocomplete="new-password"></label></p>
 <p><button id="go" type="button" hidden></button></p>
-<p id="status" role="status"></p></main>
-<script src="/assets/link.js"></script></body></html>"""
-
-_HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; script-src 'self'; connect-src 'self'; "
-                               "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-    "Referrer-Policy": "no-referrer",
-}
+<p id="status" role="status"></p><p><a href="/app">Go to sign in</a></p></main>"""
 
 
 @router.get("/link", include_in_schema=False)
-def link_page() -> HTMLResponse:
-    return HTMLResponse(_PAGE, headers=_HEADERS)
+def link_page(request: Request) -> HTMLResponse:
+    return shell(request, "Account link", _BODY, "link.js")

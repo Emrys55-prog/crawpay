@@ -150,7 +150,9 @@ class Settings(BaseSettings):
 
     @property
     def session_cookie_name(self) -> str:
-        return "__Host-crawpay_session" if self.is_production else "crawpay_session"
+        # Named per deployment: browsers do not separate cookies by port, so two local sites would collide.
+        name = f"crawpay_{self.payment_environment}_session"
+        return f"__Host-{name}" if self.is_production else name
 
     @property
     def log_dir(self) -> Path:

@@ -1,17 +1,27 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.schemas import RoleIdsIn, UserCreateIn, UserUpdateIn
-from app.api.security import Principal, client_ip, deny, require
+from app.api.security import Principal, client_ip, deny, require, settings_of
 from app.core.errors import AppError
 from app.db.session import get_db
 from app.services.auth import audit, mfa, rbac, sessions, tokens
 from app.services.auth.db import one, rows, run
+from app.services.mail import Mail, link
 
 router = APIRouter(prefix="/users", tags=["users"])
+
+
+def _send_link(request: Request, tasks: BackgroundTasks, email: str, token: str) -> dict:
+    """The link goes to the person it belongs to. In production an administrator never sees it."""
+    settings = settings_of(request)
+    tasks.add_task(request.app.state.mailer.send, Mail(
+        email, "Set your password",
+        f"Use this link within 24 hours to set your password:\n\n{link(settings, 'setup', token)}"))
+    return {} if settings.is_production else {"setup_token": token}
 
 
 def _fmt(db: Session, u) -> dict:
@@ -62,7 +72,7 @@ def list_users(p: Principal = Depends(require("users.view")), db: Session = Depe
 
 
 @router.post("", status_code=201)
-def create_user(body: UserCreateIn, request: Request, p: Principal = Depends(require("users.create")),
+def create_user(body: UserCreateIn, request: Request, tasks: BackgroundTasks, p: Principal = Depends(require("users.create")),
                 db: Session = Depends(get_db)) -> dict:
     if body.role_ids and "roles.assign" not in p.permissions:
         raise deny(db, request, p, AppError(403, "FORBIDDEN", "You do not have permission to do this."))
@@ -78,7 +88,7 @@ def create_user(body: UserCreateIn, request: Request, p: Principal = Depends(req
     audit.record(db, "user.created", user_id=p.user_id, organization_id=p.organization_id,
                  resource_type="user", resource_id=user_id, ip=client_ip(request))
     db.commit()
-    return {"success": True, "data": {"id": user_id, "setup_token": token}}
+    return {"success": True, "data": {"id": user_id, **_send_link(request, tasks, str(body.email).lower(), token)}}
 
 
 @router.patch("/{user_id}")
@@ -127,7 +137,7 @@ def set_roles(user_id: int, body: RoleIdsIn, request: Request,
 
 
 @router.post("/{user_id}/setup-link")
-def new_link(user_id: int, request: Request, p: Principal = Depends(require("users.update", recent=True)),
+def new_link(user_id: int, request: Request, tasks: BackgroundTasks, p: Principal = Depends(require("users.update", recent=True)),
              db: Session = Depends(get_db)) -> dict:
     u = _target(db, p, user_id)
     _not_self(request, db, p, user_id)
@@ -136,7 +146,7 @@ def new_link(user_id: int, request: Request, p: Principal = Depends(require("use
     audit.record(db, "user.link_issued", user_id=p.user_id, organization_id=p.organization_id,
                  resource_type="user", resource_id=user_id, ip=client_ip(request))
     db.commit()
-    return {"success": True, "data": {"setup_token": token}}
+    return {"success": True, "data": _send_link(request, tasks, u["email"], token)}
 
 
 @router.post("/{user_id}/reset-mfa")

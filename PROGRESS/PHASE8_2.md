@@ -26,12 +26,12 @@ python -m scripts.webhook_worker
 ## Test on your laptop (sandbox, APP_ENV=development)
 
 1. Add `WEBHOOK_ALLOW_LOOPBACK=true` to `.env`.
-2. You need a sandbox client's key ID (`ck_test_...`, not the secret).
-3. `python -m scripts.webhook_setup ck_test_... http://127.0.0.1:9000/webhook` and copy the secret.
+2. Open the dashboard (`/app`), then the client's page. (Phase 9 replaced `scripts/webhook_setup.py`.)
+3. Set the address `http://127.0.0.1:9000/webhook` and copy the signing secret.
 4. Terminal A: `python -m scripts.webhook_receiver whsec_...`
 5. Terminal B: `python -m scripts.webhook_worker`
 6. Terminal C:
-   - `python -m scripts.webhook_setup ck_test_... --test` prints `OK` in A.
+   - Press **Send test** on the client's page; A prints `OK`.
    - `python -m scripts.simulate_payment ck_test_...` (also `--outcome failed`, `cancelled`, `late`).
 7. Wrong secret: restart A with another value; it says `REJECTED`.
 8. Retries: restart A with `--mode 500` (or stop it), simulate a payment, then restart it normally and run

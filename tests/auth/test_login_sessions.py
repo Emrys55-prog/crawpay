@@ -8,8 +8,8 @@ def test_login_sets_a_hardened_cookie_and_stores_only_a_hash(app, org, world):
     r = c.login(org.admin.email)
     assert r.status_code == 200 and r.json()["data"]["csrf_token"]
     header = r.headers["set-cookie"].lower()
-    assert "httponly" in header and "samesite=lax" in header and "path=/" in header and "domain" not in header
-    token = c.http.cookies["crawpay_session"]
+    assert "httponly" in header and "samesite=strict" in header and "path=/" in header and "domain" not in header
+    token = c.http.cookies["crawpay_sandbox_session"]
     assert len(token) >= 40
     rows = world.sql("SELECT id FROM sessions WHERE user_id = :u", u=org.admin.id).all()
     assert [r[0] for r in rows] == [hashlib.sha256(token.encode()).hexdigest()]
@@ -109,9 +109,9 @@ def test_platform_users_have_a_shorter_idle_limit(app, world):
 
 def test_a_token_from_before_login_is_not_reused(app, org, world):
     c = login(app, org.admin)
-    before = c.http.cookies["crawpay_session"]
+    before = c.http.cookies["crawpay_sandbox_session"]
     assert c.login(org.admin.email).status_code == 200
-    assert c.http.cookies["crawpay_session"] != before
+    assert c.http.cookies["crawpay_sandbox_session"] != before
     assert world.sql("SELECT COUNT(*) FROM sessions WHERE id = :i", i=hashlib.sha256(before.encode()).hexdigest()).scalar() == 0
 
 

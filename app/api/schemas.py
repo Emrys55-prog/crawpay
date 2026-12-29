@@ -169,3 +169,11 @@ class LiveRequestIn(_Strict):
 
 class WebhookIn(_Strict):
     url: str = Field(min_length=1, max_length=500)
+
+
+class DashboardPushIn(_Strict):
+    client_id: StrictInt = Field(ge=1)
+    phone: Phone
+    amount: StrictInt = Field(ge=1, le=250_000)
+    reference: Annotated[str, StringConstraints(min_length=1, max_length=95, pattern=r"^[^\x00-\x1f\x7f]+$")]
+    account_reference: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9]{1,12}$")] = "Payment"

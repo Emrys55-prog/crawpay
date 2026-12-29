@@ -18,12 +18,12 @@ def test_administrators_are_held_at_the_second_factor_until_they_enrol(mfa_app, 
 
 def test_enrolment_confirms_with_a_code_issues_recovery_codes_and_rotates_the_token(mfa_app, org, world):
     c = login(mfa_app, org.admin)
-    before = c.http.cookies["crawpay_session"]
+    before = c.http.cookies["crawpay_sandbox_session"]
     secret, r = _enrol(c)
     assert r.status_code == 200
     codes = r.json()["data"]["recovery_codes"]
     assert len(codes) == 10 and len(set(codes)) == 10 and all(len(x) == 32 for x in codes)
-    assert c.http.cookies["crawpay_session"] != before
+    assert c.http.cookies["crawpay_sandbox_session"] != before
     c.csrf = r.json()["data"]["csrf_token"]
     assert c.get("/users").status_code == 200
     stored = world.sql("SELECT totp_secret_enc FROM user_mfa WHERE user_id = :u", u=org.admin.id).scalar()

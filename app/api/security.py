@@ -82,6 +82,16 @@ def pending_session(request: Request, db: Session = Depends(get_db), _=Depends(s
         confirmed_age=row["confirmed_age"])
 
 
+def quiet_session(request: Request, db: Session = Depends(get_db)):
+    """A valid session, read without renewing it: for asking how long is left."""
+    settings = settings_of(request)
+    token = request.cookies.get(settings.session_cookie_name)
+    row = sessions.load(db, settings, token, touch=False) if token else None
+    if row is None:
+        raise AppError(401, "UNAUTHENTICATED", "Log in to continue.")
+    return row
+
+
 def current_user(p: Principal = Depends(pending_session)) -> Principal:
     if p.mfa_pending:
         raise AppError(403, "MFA_REQUIRED", "Complete the second factor first.")
