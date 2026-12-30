@@ -1,0 +1,715 @@
+diff --git a/PROGRESS/PHASE9_3.md b/PROGRESS/PHASE9_3.md
+new file mode 100644
+index 0000000..474b269
+--- /dev/null
++++ b/PROGRESS/PHASE9_3.md
+@@ -0,0 +1,51 @@
++# Phase 9, part 3: routes for the fuller dashboard
++
++Server only. Nothing in `public/assets` changes.
++
++## Install (against commit 579872a)
++
++```bash
++git apply --check phase9-routes.patch && git apply phase9-routes.patch
++alembic upgrade head      # revision 0009: worker_heartbeats
++pytest                    # expect 411 passed
++```
++
++Restart the web app and both workers, or the health page shows them as stopped.
++
++## Routes (all under /api/v1)
++
++| Screen | Route | Permission |
++| --- | --- | --- |
++| Overview | `GET /reports/overview` | transactions.view |
++| Takings | `GET /reports/takings?date_from&date_to&group=day\|month` | transactions.view |
++| Takings export | `GET /reports/takings/export` (same query) | transactions.export, recent password |
++| By client | `GET /reports/clients?date_from&date_to` | transactions.view |
++| Failures | `GET /reports/failures?date_from&date_to` | transactions.view |
++| Needs attention | `GET /transactions/attention` | transactions.view |
++| Payment's webhooks | `GET /transactions/{id}/deliveries` | transactions.view_details and clients.view |
++| Receipt | `GET /transactions/{id}/receipt` | transactions.view_details |
++| Setup checklist | `GET /organization/setup` | organization.view |
++| Signed-in devices | `GET /auth/sessions` | signed in |
++| Sign out one / the rest | `DELETE /auth/sessions/{id}`, `POST /auth/sessions/revoke-others` | signed in |
++| Platform growth | `GET /platform/growth` | organizations.view |
++| Platform audit log | `GET /platform/audit-log?action&organization_id&date_from&date_to&page` | platform.audit_logs.view |
++| System health | `GET /platform/health` | organizations.view |
++| Help | `GET /auth/me` now includes `support_email` | signed in |
++
++## Shapes worth knowing
++
++- Reports default to the last 30 days, at most 366. Days are Nairobi days.
++- `success_rate` is a percentage of finished payments, or `null` when none finished.
++- Overview gives `today`, `last_7_days`, `last_30_days`, each with `previous`: the same length of time just before.
++- Needs attention: pending payments that are unknown or older than 10 minutes (up to 100), and `failed_webhooks`.
++- Health: each worker has `running` and `seconds_since_seen`. The `scheduler` runs inside the web app when
++  `RUN_SCHEDULER=true`.
++
++## No route needed
++
++API guide, privacy, terms, help text and not-found pages are static. `/privacy` and `/terms` would still need
++page shells in `app/api/pages.py`; they are not written.
++
++## Not included
++
++Filtering organizations by "setup complete".
+diff --git a/app/api/auth.py b/app/api/auth.py
+index c018ef3..4801c42 100644
+--- a/app/api/auth.py
++++ b/app/api/auth.py
+@@ -1,5 +1,7 @@
+ from __future__ import annotations
+ 
++import hashlib
++
+ import segno
+ from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
+ from sqlalchemy.orm import Session
+@@ -13,7 +15,7 @@ from app.core.deps import get_encryption_service
+ from app.core.errors import AppError
+ from app.db.session import get_db
+ from app.services.auth import audit, mfa, passwords, rbac, sessions, throttle, tokens
+-from app.services.auth.db import one, run
++from app.services.auth.db import one, rows, run
+ from app.services.organizations import recovery
+ from app.services.security.encryption import EncryptionService
+ 
+@@ -97,11 +99,56 @@ def session_time(request: Request, row=Depends(quiet_session)) -> dict:
+     return _ok(seconds_left=max(0, min(idle_left, row["absolute_left"])), absolute_left=max(0, row["absolute_left"]))
+ 
+ 
++def _handle(session_id: str) -> str:
++    """Names a session on screen without giving out what is stored for it."""
++    return hashlib.sha256(("handle:" + session_id).encode()).hexdigest()[:16]
++
++
++def _own_sessions(db: Session, settings: Settings, p: Principal) -> list[dict]:
++    return rows(db, "SELECT id, ip_address, user_agent, created_at, last_activity FROM sessions"
++                    " WHERE user_id = :u AND expires_at > NOW() AND last_activity > NOW() - INTERVAL :s SECOND"
++                    " ORDER BY last_activity DESC", u=p.user_id,
++                s=sessions.idle_seconds(settings, p.organization_id))
++
++
++@router.get("/sessions")
++def my_sessions(request: Request, p: Principal = Depends(current_user), db: Session = Depends(get_db)) -> dict:
++    return _ok(items=[{"id": _handle(r["id"]), "current": r["id"] == p.session_id, "ip_address": r["ip_address"],
++                       "user_agent": r["user_agent"], "created_at": r["created_at"].isoformat() + "Z",
++                       "last_activity": r["last_activity"].isoformat() + "Z"}
++                      for r in _own_sessions(db, settings_of(request), p)])
++
++
++@router.post("/sessions/revoke-others")
++def revoke_others(request: Request, p: Principal = Depends(current_user), db: Session = Depends(get_db)) -> dict:
++    others = [r["id"] for r in _own_sessions(db, settings_of(request), p) if r["id"] != p.session_id]
++    for session_id in others:
++        sessions.revoke(db, session_id)
++    audit.record(db, "session.revoked", user_id=p.user_id, organization_id=p.organization_id,
++                 ip=client_ip(request), details={"count": len(others)})
++    db.commit()
++    return _ok(revoked=len(others))
++
++
++@router.delete("/sessions/{handle}")
++def revoke_session(handle: str, request: Request, p: Principal = Depends(current_user),
++                   db: Session = Depends(get_db)) -> dict:
++    for row in _own_sessions(db, settings_of(request), p):  # only ever this user's
++        if _handle(row["id"]) == handle and row["id"] != p.session_id:
++            sessions.revoke(db, row["id"])
++            audit.record(db, "session.revoked", user_id=p.user_id, organization_id=p.organization_id,
++                         ip=client_ip(request), details={"count": 1})
++            db.commit()
++            return _ok(revoked=1)
++    raise AppError(404, "NOT_FOUND", "No such session. Use Sign out to end this one.")
++
++
+ @router.get("/me")
+ def me(request: Request, p: Principal = Depends(pending_session), db: Session = Depends(get_db)) -> dict:
+     settings = settings_of(request)
+     info = _session_info(settings, p.token, p.mfa_pending, db, p.user_id)
+     info["environment"] = settings.payment_environment
++    info["support_email"] = settings.support_email or None
+     return _ok(user={"id": p.user_id, "name": p.name, "email": p.email, "organization_id": p.organization_id},
+                permissions=sorted(p.permissions), **info)
+ 
+diff --git a/app/api/organization.py b/app/api/organization.py
+index 22f7876..ee33c0b 100644
+--- a/app/api/organization.py
++++ b/app/api/organization.py
+@@ -12,6 +12,7 @@ from app.api.security import Principal, client_ip, require, require_client_admin
+ from app.core.deps import get_credential_service
+ from app.core.errors import AppError
+ from app.db.session import get_db
++from app.services.auth.db import rows
+ from app.services.auth import audit
+ from app.services.mpesa.credentials import OrganizationCredentialService
+ from app.services.organizations import deletion, recovery, registry
+@@ -25,6 +26,22 @@ def _ok(data) -> dict:
+     return {"success": True, "data": data}
+ 
+ 
++@router.get("/setup")
++def setup_checklist(request: Request, p: Principal = Depends(require("organization.view")),
++                    db: Session = Depends(get_db)) -> dict:
++    """What a new organization still has to do before its first payment."""
++    params = {"o": p.organization_id, "e": settings_of(request).payment_environment}
++    checks = {
++        "credentials": "SELECT 1 FROM organization_credentials WHERE organization_id = :o AND environment = :e AND is_active = 1",
++        "client": "SELECT 1 FROM clients WHERE organization_id = :o AND environment = :e AND status = 'active'",
++        "webhook": "SELECT 1 FROM merchant_webhooks w JOIN clients c ON c.id = w.client_id"
++                   " WHERE c.organization_id = :o AND c.environment = :e AND w.is_active = 1",
++        "first_payment": "SELECT 1 FROM transactions t JOIN clients c ON c.id = t.client_id"
++                         " WHERE t.organization_id = :o AND c.environment = :e AND t.status = 'SUCCESS'"}
++    done = {name: bool(rows(db, sql + " LIMIT 1", **params)) for name, sql in checks.items()}
++    return {"success": True, "data": {"steps": done, "complete": all(done.values())}}
++
++
+ @router.get("")
+ def profile(p: Principal = Depends(require("organization.view")), db: Session = Depends(get_db)) -> dict:
+     return _ok(registry.get(db, p.organization_id))
+diff --git a/app/api/platform.py b/app/api/platform.py
+index 151e98c..2d465ae 100644
+--- a/app/api/platform.py
++++ b/app/api/platform.py
+@@ -1,16 +1,19 @@
+ """Super Admin routes. Registry records and written-request approvals only."""
+ from __future__ import annotations
+ 
++from datetime import date
+ from typing import Literal
+ 
+ from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
+ from sqlalchemy.orm import Session
+ 
++from app import __version__
+ from app.api.schemas import (ConfirmDeletionIn, InviteIn, OrganizationCreateIn, OrganizationUpdateIn, ReasonIn,
+                              WrittenRequestIn)
+ from app.api.security import Principal, client_ip, require_platform, settings_of
+ from app.db.session import get_db
+-from app.services.auth.db import rows
++from app.services.auth.db import rows, scalar
++from app.services import health
+ from app.services.auth import audit
+ from app.services.mail import Mail, link
+ from app.services.organizations import deletion, live_requests, notices, recovery, registry
+@@ -47,6 +50,58 @@ def overview(p: Principal = Depends(require_platform("organizations.view")), db:
+         "deletion": len(deletion.waiting(db))}})
+ 
+ 
++@router.get("/growth")
++def growth(p: Principal = Depends(require_platform("organizations.view")), db: Session = Depends(get_db)) -> dict:
++    """Registrations per month for a year, and how long the oldest request of each kind has waited."""
++    months = rows(db, "SELECT DATE_FORMAT(created_at, '%Y-%m') AS month, COUNT(*) AS count FROM organizations"
++                      " WHERE created_at >= DATE_FORMAT(NOW() - INTERVAL 11 MONTH, '%Y-%m-01')"
++                      " GROUP BY month ORDER BY month")
++    oldest = {}
++    for name, found in (("live_requests", live_requests.pending(db)), ("recovery", recovery.pending(db)),
++                        ("deletion", deletion.waiting(db))):
++        first = min((r["created_at"] for r in found), default=None)
++        oldest[name] = (first if isinstance(first, str) or first is None else first.isoformat() + "Z")
++    return _ok({"new_per_month": months, "oldest_waiting": oldest})
++
++
++@router.get("/audit-log")
++def platform_audit(action: str | None = Query(None, max_length=100, pattern=r"^[a-z_.]+$"),
++                   organization_id: int | None = Query(None, ge=1),
++                   date_from: date | None = None, date_to: date | None = None,
++                   page: int = Query(1, ge=1, le=100000), per_page: int = Query(25, ge=1, le=100),
++                   p: Principal = Depends(require_platform("platform.audit_logs.view")),
++                   db: Session = Depends(get_db)) -> dict:
++    """Only what platform users did. What an organization's people did is not read here."""
++    where, params = ["u.organization_id IS NULL"], {}
++    if action:
++        where.append("(a.action = :a OR a.action LIKE :l ESCAPE '!')")
++        params.update(a=action, l=action.replace("_", "!_") + ".%")
++    if organization_id:
++        where.append("a.organization_id = :o")
++        params["o"] = organization_id
++    if date_from:
++        where.append("a.created_at >= :f")
++        params["f"] = date_from
++    if date_to:
++        where.append("a.created_at < :u + INTERVAL 1 DAY")
++        params["u"] = date_to
++    clause = " FROM audit_logs a JOIN users u ON u.id = a.user_id WHERE " + " AND ".join(where)
++    total = scalar(db, "SELECT COUNT(*)" + clause, **params)
++    found = rows(db, "SELECT a.id, a.action, a.organization_id, a.resource_type, a.resource_id, a.ip_address,"
++                     " a.created_at, u.email AS user_email" + clause + " ORDER BY a.id DESC LIMIT :n OFFSET :k",
++                 n=per_page, k=(page - 1) * per_page, **params)
++    for row in found:
++        row["created_at"] = row["created_at"].isoformat() + "Z"
++    return _ok({"items": found, "total": total, "page": page, "per_page": per_page})
++
++
++@router.get("/health")
++def system_health(p: Principal = Depends(require_platform("organizations.view")),
++                  db: Session = Depends(get_db)) -> dict:
++    """Whether the parts are running. No payment or organization figures."""
++    return _ok({"database": True, "version": __version__, "workers": health.workers(db)})
++
++
+ @router.get("/organizations")
+ def list_organizations(status: Literal["active", "suspended", "pending_deletion", "erased"] | None = None,
+                        q: str | None = Query(None, max_length=150), page: int = Query(1, ge=1, le=100000),
+diff --git a/app/api/reports.py b/app/api/reports.py
+new file mode 100644
+index 0000000..0ca152b
+--- /dev/null
++++ b/app/api/reports.py
+@@ -0,0 +1,59 @@
++"""Figures for an organization's own dashboard. There is no platform version of these routes."""
++from __future__ import annotations
++
++from datetime import date
++from typing import Literal
++
++from fastapi import APIRouter, Depends, Query, Request, Response
++from sqlalchemy.orm import Session
++
++from app.api.security import Principal, client_ip, require
++from app.db.session import get_db
++from app.services.auth import audit
++from app.services.payments import reports
++
++router = APIRouter(prefix="/reports", tags=["reports"])
++
++
++def _ok(data) -> dict:
++    return {"success": True, "data": data}
++
++
++def period(date_from: date | None = Query(None, ge=date(2000, 1, 1), le=date(2100, 1, 1)),
++           date_to: date | None = Query(None, ge=date(2000, 1, 1), le=date(2100, 1, 1))) -> tuple[date, date]:
++    return reports.date_range(date_from, date_to)
++
++
++@router.get("/overview")
++def overview(p: Principal = Depends(require("transactions.view")), db: Session = Depends(get_db)) -> dict:
++    return _ok(reports.overview(db, p.organization_id))
++
++
++@router.get("/takings")
++def takings(group: Literal["day", "month"] = "day", span: tuple = Depends(period),
++            p: Principal = Depends(require("transactions.view")), db: Session = Depends(get_db)) -> dict:
++    return _ok(reports.takings(db, p.organization_id, *span, group))
++
++
++@router.get("/takings/export")
++def export_takings(request: Request, group: Literal["day", "month"] = "day", span: tuple = Depends(period),
++                   p: Principal = Depends(require("transactions.export", recent=True)),
++                   db: Session = Depends(get_db)) -> Response:
++    content = reports.takings_csv(reports.takings(db, p.organization_id, *span, group))
++    audit.record(db, "report.exported", user_id=p.user_id, organization_id=p.organization_id,
++                 ip=client_ip(request), details={"from": span[0].isoformat(), "to": span[1].isoformat()})
++    db.commit()
++    return Response(content, media_type="text/csv; charset=utf-8",
++                    headers={"Content-Disposition": 'attachment; filename="takings.csv"'})
++
++
++@router.get("/clients")
++def by_client(span: tuple = Depends(period), p: Principal = Depends(require("transactions.view")),
++              db: Session = Depends(get_db)) -> dict:
++    return _ok(reports.by_client(db, p.organization_id, *span))
++
++
++@router.get("/failures")
++def failures(span: tuple = Depends(period), p: Principal = Depends(require("transactions.view")),
++             db: Session = Depends(get_db)) -> dict:
++    return _ok(reports.failures(db, p.organization_id, *span))
+diff --git a/app/api/transactions.py b/app/api/transactions.py
+index fa93202..320448a 100644
+--- a/app/api/transactions.py
++++ b/app/api/transactions.py
+@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
+ 
+ from app.api.merchant import _encryption
+ from app.api.schemas import DashboardPushIn
+-from app.api.security import Principal, client_ip, require, settings_of
++from app.api.security import Principal, client_ip, deny, require, settings_of
+ from app.core.errors import AppError, error_body
+ from app.db.session import get_db
+ from app.services.auth import audit
+@@ -48,6 +48,11 @@ def summary(days: int = Query(7, ge=1, le=90), p: Principal = Depends(require("t
+     return _ok(dashboard.summary(db, p.organization_id, days))
+ 
+ 
++@router.get("/attention")
++def needs_attention(p: Principal = Depends(require("transactions.view")), db: Session = Depends(get_db)) -> dict:
++    return _ok(dashboard.attention(db, p.organization_id))
++
++
+ @router.get("/clients")
+ def filter_clients(p: Principal = Depends(require("transactions.view")), db: Session = Depends(get_db)) -> dict:
+     """Names only, so that someone without clients.view can still filter and choose."""
+@@ -100,3 +105,17 @@ def send_prompt(body: DashboardPushIn, request: Request,
+ def get_transaction(transaction_id: int, p: Principal = Depends(require("transactions.view_details")),
+                     db: Session = Depends(get_db)) -> dict:
+     return _ok(dashboard.detail(db, p.organization_id, transaction_id))
++
++
++@router.get("/{transaction_id}/deliveries")
++def get_deliveries(transaction_id: int, request: Request, p: Principal = Depends(require("transactions.view_details")),
++                   db: Session = Depends(get_db)) -> dict:
++    if "clients.view" not in p.permissions:  # webhook history belongs to the client
++        raise deny(db, request=request, p=p, error=AppError(403, "FORBIDDEN", "You do not have permission to do this."))
++    return _ok(dashboard.deliveries(db, p.organization_id, transaction_id))
++
++
++@router.get("/{transaction_id}/receipt")
++def get_receipt(transaction_id: int, p: Principal = Depends(require("transactions.view_details")),
++                db: Session = Depends(get_db)) -> dict:
++    return _ok(dashboard.receipt(db, p.organization_id, transaction_id))
+diff --git a/app/factory.py b/app/factory.py
+index d73e640..c7b7ecb 100644
+--- a/app/factory.py
++++ b/app/factory.py
+@@ -12,7 +12,7 @@ from app import __version__
+ from fastapi import APIRouter
+ from sqlalchemy.orm import Session
+ 
+-from app.api import (audit_log, auth, callbacks, clients, golive, merchant, organization, pages, platform, roles,
++from app.api import (audit_log, auth, callbacks, clients, golive, merchant, organization, pages, platform, reports, roles,
+                      transactions, users, webhooks)
+ from app.api.link import router as link_router
+ from app.api.health import router as health_router
+@@ -84,7 +84,7 @@ def create_app(settings: Settings | None = None, *, setup_logging: bool = True)
+     app.include_router(pages.router)
+     api = APIRouter(prefix="/api/v1")
+     for module in (auth, users, roles, platform, organization, clients, merchant, callbacks, webhooks, transactions,
+-                   audit_log):
++                   audit_log, reports):
+         api.include_router(module.router)
+     api.include_router(golive.api)
+     app.include_router(api)
+diff --git a/app/services/health.py b/app/services/health.py
+new file mode 100644
+index 0000000..1f7d89c
+--- /dev/null
++++ b/app/services/health.py
+@@ -0,0 +1,22 @@
++"""Workers leave a sign of life; the platform health page reads it. Holds no organization data."""
++from __future__ import annotations
++
++from sqlalchemy.orm import Session
++
++from app.services.auth.db import rows, run
++
++# Seconds of silence after which a worker counts as stopped.
++WORKERS = {"payment_worker": 90, "webhook_worker": 90, "scheduler": 200}
++
++
++def beat(db: Session, name: str) -> None:
++    run(db, "INSERT INTO worker_heartbeats (name, last_seen) VALUES (:n, NOW())"
++            " ON DUPLICATE KEY UPDATE last_seen = NOW()", n=name)
++    db.commit()
++
++
++def workers(db: Session) -> list[dict]:
++    seen = {r["name"]: r["age"] for r in rows(
++        db, "SELECT name, TIMESTAMPDIFF(SECOND, last_seen, NOW()) AS age FROM worker_heartbeats")}
++    return [{"name": name, "seconds_since_seen": seen.get(name),
++             "running": name in seen and seen[name] <= limit} for name, limit in WORKERS.items()]
+diff --git a/app/services/organizations/worker.py b/app/services/organizations/worker.py
+index b097332..57a25ee 100644
+--- a/app/services/organizations/worker.py
++++ b/app/services/organizations/worker.py
+@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
+ 
+ from app.core.config import Settings
+ from app.db.session import get_engine
++from app.services import health
+ from app.services.mail import Mailer
+ from app.services.organizations import deletion, recovery
+ 
+@@ -12,4 +13,5 @@ def run_due(settings: Settings, mailer: Mailer) -> None:
+         mails = deletion.start_due(db)
+         deletion.erase_due(db)
+         recovery.release_due(db, settings, mailer)
++        health.beat(db, "scheduler")
+     mailer.send_all(mails)
+diff --git a/app/services/payments/dashboard.py b/app/services/payments/dashboard.py
+index 5dba198..4848d3d 100644
+--- a/app/services/payments/dashboard.py
++++ b/app/services/payments/dashboard.py
+@@ -126,3 +126,33 @@ def export_csv(db: Session, organization_id: int, **filters) -> tuple[str, int]:
+         writer.writerow([_cell(v) for v in (r["id"], when, r["client"], r["merchant_reference"], mask(r["phone"]),
+                                             int(r["amount"]), r["status"], r["outcome_reason"], r["receipt_number"])])
+     return out.getvalue(), len(found)
++
++
++ATTENTION_MINUTES = 10
++
++
++def attention(db: Session, organization_id: int) -> dict:
++    """Payments whose outcome is unknown or overdue, and webhooks that gave up."""
++    found = rows(db, f"{_LIST} WHERE t.organization_id = :o AND t.status = 'PENDING'"
++                     " AND (s.status = 'UNKNOWN' OR t.created_at < NOW() - INTERVAL :m MINUTE)"
++                     " ORDER BY t.created_at LIMIT 100", o=organization_id, m=ATTENTION_MINUTES)
++    webhooks = scalar(db, "SELECT COUNT(*) FROM webhook_deliveries WHERE organization_id = :o"
++                          " AND status = 'EXHAUSTED'", o=organization_id)
++    return {"payments": [_public(r) for r in found], "failed_webhooks": webhooks}
++
++
++def deliveries(db: Session, organization_id: int, transaction_id: int) -> list[dict]:
++    detail(db, organization_id, transaction_id)  # 404 for another organization's
++    found = rows(db, "SELECT id, client_id, event, status, attempts, last_http_status, last_error, created_at,"
++                     " delivered_at FROM webhook_deliveries WHERE organization_id = :o AND transaction_id = :t"
++                     " ORDER BY id", o=organization_id, t=transaction_id)
++    return [{**r, "created_at": stamp(r["created_at"]), "delivered_at": stamp(r["delivered_at"])} for r in found]
++
++
++def receipt(db: Session, organization_id: int, transaction_id: int) -> dict:
++    found = detail(db, organization_id, transaction_id)
++    if found["status"] != "SUCCESS":
++        raise AppError(409, "NOT_PAID", "Only a successful payment has a receipt.")
++    name = scalar(db, "SELECT name FROM organizations WHERE id = :o", o=organization_id)
++    keys = ("id", "receipt_number", "amount", "phone", "merchant_reference", "client", "created_at", "confirmed_at")
++    return {"organization": name, **{k: found[k] for k in keys}}
+diff --git a/app/services/payments/reports.py b/app/services/payments/reports.py
+new file mode 100644
+index 0000000..0f97df4
+--- /dev/null
++++ b/app/services/payments/reports.py
+@@ -0,0 +1,85 @@
++"""Summaries of one organization's payments. Days are Nairobi days."""
++from __future__ import annotations
++
++from datetime import date, datetime, timedelta, timezone
++
++from sqlalchemy.orm import Session
++
++from app.core.errors import AppError
++from app.services.auth.db import one, rows
++from app.services.payments.dashboard import EAT, _cell, _utc_start, today
++
++MAX_DAYS = 366
++_TOTALS = ("COUNT(*) AS attempts, COALESCE(SUM(t.status = 'SUCCESS'), 0) AS successful,"
++           " COALESCE(SUM(t.status <> 'PENDING'), 0) AS finished,"
++           " COALESCE(SUM(IF(t.status = 'SUCCESS', t.amount, 0)), 0) AS total")
++
++
++def _figures(row: dict) -> dict:
++    finished, successful = int(row["finished"]), int(row["successful"])
++    return {"attempts": int(row["attempts"]), "successful": successful, "total": int(row["total"]),
++            "success_rate": round(100 * successful / finished, 1) if finished else None}
++
++
++def date_range(date_from: date | None, date_to: date | None) -> tuple[date, date]:
++    """The last 30 days unless told otherwise."""
++    last = date_to or today()
++    first = date_from or last - timedelta(days=29)
++    if first > last or (last - first).days >= MAX_DAYS:
++        raise AppError(422, "VALIDATION_ERROR", f"Choose a range of 1 to {MAX_DAYS} days.")
++    return first, last
++
++
++def _between(organization_id: int, first: date, last: date) -> tuple[str, dict]:
++    return (" WHERE t.organization_id = :o AND t.created_at >= :f AND t.created_at < :u",
++            {"o": organization_id, "f": _utc_start(first), "u": _utc_start(last + timedelta(days=1))})
++
++
++def overview(db: Session, organization_id: int) -> dict:
++    """Today, 7 and 30 days, each against the same stretch of time just before it."""
++    now = datetime.now(timezone.utc).astimezone(EAT).replace(tzinfo=None) - timedelta(hours=3)  # naive UTC
++    result = {}
++    for name, days in (("today", 1), ("last_7_days", 7), ("last_30_days", 30)):
++        start, length = _utc_start(today() - timedelta(days=days - 1)), timedelta(days=days)
++        figures = []
++        for low, high in ((start, now + timedelta(seconds=1)), (start - length, now - length)):
++            figures.append(_figures(one(
++                db, f"SELECT {_TOTALS} FROM transactions t WHERE t.organization_id = :o"
++                    " AND t.created_at >= :f AND t.created_at < :u", o=organization_id, f=low, u=high)))
++        result[name] = {**figures[0], "previous": figures[1]}
++    return result
++
++
++def takings(db: Session, organization_id: int, first: date, last: date, group: str) -> list[dict]:
++    """Every day or month in the range, including the empty ones."""
++    clause, params = _between(organization_id, first, last)
++    fmt = "%Y-%m" if group == "month" else "%Y-%m-%d"
++    found = {r["period"]: r for r in rows(
++        db, f"SELECT DATE_FORMAT(t.created_at + INTERVAL 3 HOUR, :fmt) AS period, {_TOTALS}"
++            f" FROM transactions t{clause} GROUP BY period", fmt=fmt, **params)}
++    periods = dict.fromkeys((first + timedelta(days=n)).strftime(fmt) for n in range((last - first).days + 1))
++    empty = {"attempts": 0, "successful": 0, "finished": 0, "total": 0}
++    return [{"period": p, **_figures(found.get(p, empty))} for p in periods]
++
++
++def takings_csv(items: list[dict]) -> str:
++    lines = ["period,attempts,successful,total,success_rate"]
++    lines += [",".join(_cell(i[k]) for k in ("period", "attempts", "successful", "total", "success_rate")) for i in items]
++    return "\r\n".join(lines) + "\r\n"
++
++
++def by_client(db: Session, organization_id: int, first: date, last: date) -> list[dict]:
++    clause, params = _between(organization_id, first, last)
++    found = rows(db, f"SELECT c.id AS client_id, c.name AS client, {_TOTALS} FROM transactions t"
++                     " JOIN clients c ON c.id = t.client_id AND c.organization_id = t.organization_id"
++                     f"{clause} GROUP BY c.id, c.name ORDER BY total DESC, c.name", **params)
++    return [{"client_id": r["client_id"], "client": r["client"], **_figures(r)} for r in found]
++
++
++def failures(db: Session, organization_id: int, first: date, last: date) -> list[dict]:
++    clause, params = _between(organization_id, first, last)
++    found = rows(db, "SELECT t.status, COALESCE(t.outcome_reason, 'UNSPECIFIED') AS reason, COUNT(*) AS count,"
++                     f" SUM(t.amount) AS total FROM transactions t{clause}"
++                     " AND t.status IN ('FAILED', 'CANCELLED', 'TIMEOUT')"
++                     " GROUP BY t.status, reason ORDER BY count DESC, reason", **params)
++    return [{**r, "total": int(r["total"])} for r in found]
+diff --git a/database/alembic/versions/2026_12_30_1200-0009_heartbeats.py b/database/alembic/versions/2026_12_30_1200-0009_heartbeats.py
+new file mode 100644
+index 0000000..bf8fcf5
+--- /dev/null
++++ b/database/alembic/versions/2026_12_30_1200-0009_heartbeats.py
+@@ -0,0 +1,22 @@
++"""Worker heartbeats for the platform health page
++
++Revision ID: 0009
++Revises: 0008
++Create Date: 2026-12-30 12:00:00
++"""
++from alembic import op
++
++revision = "0009"
++down_revision = "0008"
++branch_labels = None
++depends_on = None
++
++
++def upgrade() -> None:
++    op.execute("CREATE TABLE IF NOT EXISTS worker_heartbeats ("
++               " name VARCHAR(40) NOT NULL PRIMARY KEY, last_seen TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
++               " ENGINE=InnoDB")
++
++
++def downgrade() -> None:
++    op.execute("DROP TABLE IF EXISTS worker_heartbeats")
+diff --git a/scripts/payment_worker.py b/scripts/payment_worker.py
+index 3f288b2..29cc957 100644
+--- a/scripts/payment_worker.py
++++ b/scripts/payment_worker.py
+@@ -12,7 +12,7 @@ from app.core.config import get_settings
+ from app.core.deps import get_encryption_service
+ from app.core.logging_setup import configure_logging
+ from app.db.session import get_engine
+-from app.services import deployment
++from app.services import deployment, health
+ from app.services.mpesa.daraja import DarajaClient
+ from app.services.payments import callbacks, reconcile
+ 
+@@ -33,6 +33,7 @@ def main() -> None:
+                 with Session(get_engine()) as db:
+                     callbacks.process_waiting(db)
+                     reconcile.run_due(db, settings, client, encryption)
++                    health.beat(db, "payment_worker")
+             except Exception:
+                 logging.getLogger("app.worker").exception("Payment worker pass failed")
+                 if "--once" in sys.argv:
+diff --git a/scripts/webhook_worker.py b/scripts/webhook_worker.py
+index de387e2..2d5ba26 100644
+--- a/scripts/webhook_worker.py
++++ b/scripts/webhook_worker.py
+@@ -12,7 +12,7 @@ from app.core.config import get_settings
+ from app.core.deps import get_encryption_service
+ from app.core.logging_setup import configure_logging
+ from app.db.session import get_engine
+-from app.services import deployment
++from app.services import deployment, health
+ from app.services.mail import Mailer
+ from app.services.webhooks import delivery
+ 
+@@ -34,6 +34,7 @@ def main() -> None:
+             try:
+                 with Session(get_engine()) as db:
+                     sent = delivery.run_due(db, settings, encryption, mailer)
++                    health.beat(db, "webhook_worker")
+             except Exception:
+                 logging.getLogger("app.worker").exception("Webhook worker pass failed")
+                 if "--once" in sys.argv:
+diff --git a/tests/dashboard/test_dashboard_routes.py b/tests/dashboard/test_dashboard_routes.py
+new file mode 100644
+index 0000000..d8f4743
+--- /dev/null
++++ b/tests/dashboard/test_dashboard_routes.py
+@@ -0,0 +1,67 @@
++"""Routes for the fuller dashboard: reports, checklist, sessions and platform pages."""
++from tests.auth.conftest import _fresh_throttle, app, login, org, world  # noqa: F401
++from tests.dashboard.test_dashboard import data, idle, shop  # noqa: F401
++from tests.organizations.conftest import outbox, root  # noqa: F401
++
++from app.services import health
++
++ORGANIZATION = ["/reports/overview", "/reports/takings", "/reports/clients", "/reports/failures",
++                "/transactions/attention", "/organization/setup"]
++
++
++def test_reports_add_up_and_stay_in_their_organization(app, shop, world):
++    admin, _ = shop
++    today = data(admin.get("/reports/overview"))["today"]
++    assert today["total"] == 100 and today["success_rate"] == 50.0 and today["previous"]["total"] == 0
++    days = data(admin.get("/reports/takings"))
++    assert len(days) == 30 and days[-1]["total"] == 100
++    assert sum(m["total"] for m in data(admin.get("/reports/takings?group=month"))) == 100
++    assert data(admin.get("/reports/clients"))[0]["total"] == 100
++    assert data(admin.get("/reports/failures"))[0]["count"] == 1
++    assert "period,attempts" in admin.get("/reports/takings/export").text
++    assert admin.get("/reports/takings?date_from=2020-01-01").status_code == 422
++    other, role = world.mkorg()
++    stranger = login(app, world.mkuser(other, [role]))
++    assert data(stranger.get("/reports/overview"))["today"]["total"] == 0
++    assert data(stranger.get("/reports/clients")) == []
++
++
++def test_super_admin_gets_no_organization_reports(shop, root):
++    for path in ORGANIZATION:
++        assert root.get(path).status_code == 403, path
++
++
++def test_checklist_receipt_and_attention(shop, org, world):
++    admin, _ = shop
++    setup = data(admin.get("/organization/setup"))
++    assert setup["steps"]["client"] and setup["steps"]["first_payment"] and not setup["complete"]
++    paid = data(admin.get("/transactions?status=SUCCESS"))["items"][0]["id"]
++    unpaid = data(admin.get("/transactions?status=FAILED"))["items"][0]["id"]
++    assert data(admin.get(f"/transactions/{paid}/receipt"))["amount"] == 100
++    assert admin.get(f"/transactions/{unpaid}/receipt").status_code == 409
++    assert isinstance(data(admin.get(f"/transactions/{paid}/deliveries")), list)
++    assert data(admin.get("/transactions/attention"))["payments"] == []
++    world.sql("UPDATE transactions SET status = 'PENDING', created_at = NOW() - INTERVAL 1 HOUR WHERE id = :i", i=unpaid)
++    assert [p["id"] for p in data(admin.get("/transactions/attention"))["payments"]] == [unpaid]
++
++
++def test_a_user_sees_and_ends_only_their_own_sessions(app, org):
++    first, second = login(app, org.admin), login(app, org.admin)
++    listed = data(first.get("/auth/sessions"))["items"]
++    assert len(listed) >= 2 and sum(s["current"] for s in listed) == 1
++    other = login(app, org.viewer)
++    mine = next(s["id"] for s in listed if s["current"])
++    assert other.call("DELETE", f"/auth/sessions/{mine}").status_code == 404
++    assert data(first.post("/auth/sessions/revoke-others"))["revoked"] >= 1
++    assert second.get("/auth/me").status_code == 401 and first.get("/auth/me").status_code == 200
++
++
++def test_platform_pages(app, root, org, world):
++    assert set(data(root.get("/platform/growth"))) == {"new_per_month", "oldest_waiting"}
++    log = data(root.get("/platform/audit-log"))
++    assert all(item["user_email"] != org.admin.email for item in log["items"])
++    with_worker = data(root.get("/platform/health"))
++    assert with_worker["database"] and {w["name"] for w in with_worker["workers"]} == set(health.WORKERS)
++    admin = login(app, org.admin)
++    for path in ("/platform/growth", "/platform/audit-log", "/platform/health"):
++        assert admin.get(path).status_code == 403, path
+diff --git a/tests/unit/test_migrations.py b/tests/unit/test_migrations.py
+index 9b91f3d..54646e9 100644
+--- a/tests/unit/test_migrations.py
++++ b/tests/unit/test_migrations.py
+@@ -16,7 +16,7 @@ def cfg():
+ 
+ def test_there_is_exactly_one_head(cfg):
+     script = ScriptDirectory.from_config(cfg)
+-    assert script.get_heads() == ["0008"]
++    assert script.get_heads() == ["0009"]
+     assert script.get_revision("0001").down_revision is None
+ 
+ 

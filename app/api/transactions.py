@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.api.merchant import _encryption
 from app.api.schemas import DashboardPushIn
-from app.api.security import Principal, client_ip, require, settings_of
+from app.api.security import Principal, client_ip, deny, require, settings_of
 from app.core.errors import AppError, error_body
 from app.db.session import get_db
 from app.services.auth import audit
@@ -46,6 +46,11 @@ def list_transactions(f: dict = Depends(filters), page: int = Query(1, ge=1, le=
 def summary(days: int = Query(7, ge=1, le=90), p: Principal = Depends(require("transactions.view")),
             db: Session = Depends(get_db)) -> dict:
     return _ok(dashboard.summary(db, p.organization_id, days))
+
+
+@router.get("/attention")
+def needs_attention(p: Principal = Depends(require("transactions.view")), db: Session = Depends(get_db)) -> dict:
+    return _ok(dashboard.attention(db, p.organization_id))
 
 
 @router.get("/clients")
@@ -100,3 +105,17 @@ def send_prompt(body: DashboardPushIn, request: Request,
 def get_transaction(transaction_id: int, p: Principal = Depends(require("transactions.view_details")),
                     db: Session = Depends(get_db)) -> dict:
     return _ok(dashboard.detail(db, p.organization_id, transaction_id))
+
+
+@router.get("/{transaction_id}/deliveries")
+def get_deliveries(transaction_id: int, request: Request, p: Principal = Depends(require("transactions.view_details")),
+                   db: Session = Depends(get_db)) -> dict:
+    if "clients.view" not in p.permissions:  # webhook history belongs to the client
+        raise deny(db, request=request, p=p, error=AppError(403, "FORBIDDEN", "You do not have permission to do this."))
+    return _ok(dashboard.deliveries(db, p.organization_id, transaction_id))
+
+
+@router.get("/{transaction_id}/receipt")
+def get_receipt(transaction_id: int, p: Principal = Depends(require("transactions.view_details")),
+                db: Session = Depends(get_db)) -> dict:
+    return _ok(dashboard.receipt(db, p.organization_id, transaction_id))

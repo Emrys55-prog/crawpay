@@ -1,16 +1,19 @@
 """Super Admin routes. Registry records and written-request approvals only."""
 from __future__ import annotations
 
+from datetime import date
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from sqlalchemy.orm import Session
 
+from app import __version__
 from app.api.schemas import (ConfirmDeletionIn, InviteIn, OrganizationCreateIn, OrganizationUpdateIn, ReasonIn,
                              WrittenRequestIn)
 from app.api.security import Principal, client_ip, require_platform, settings_of
 from app.db.session import get_db
-from app.services.auth.db import rows
+from app.services.auth.db import rows, scalar
+from app.services import health
 from app.services.auth import audit
 from app.services.mail import Mail, link
 from app.services.organizations import deletion, live_requests, notices, recovery, registry
@@ -45,6 +48,58 @@ def overview(p: Principal = Depends(require_platform("organizations.view")), db:
     return _ok({"organizations": counts, "waiting": {
         "live_requests": len(live_requests.pending(db)), "recovery": len(recovery.pending(db)),
         "deletion": len(deletion.waiting(db))}})
+
+
+@router.get("/growth")
+def growth(p: Principal = Depends(require_platform("organizations.view")), db: Session = Depends(get_db)) -> dict:
+    """Registrations per month for a year, and how long the oldest request of each kind has waited."""
+    months = rows(db, "SELECT DATE_FORMAT(created_at, '%Y-%m') AS month, COUNT(*) AS count FROM organizations"
+                      " WHERE created_at >= DATE_FORMAT(NOW() - INTERVAL 11 MONTH, '%Y-%m-01')"
+                      " GROUP BY month ORDER BY month")
+    oldest = {}
+    for name, found in (("live_requests", live_requests.pending(db)), ("recovery", recovery.pending(db)),
+                        ("deletion", deletion.waiting(db))):
+        first = min((r["created_at"] for r in found), default=None)
+        oldest[name] = (first if isinstance(first, str) or first is None else first.isoformat() + "Z")
+    return _ok({"new_per_month": months, "oldest_waiting": oldest})
+
+
+@router.get("/audit-log")
+def platform_audit(action: str | None = Query(None, max_length=100, pattern=r"^[a-z_.]+$"),
+                   organization_id: int | None = Query(None, ge=1),
+                   date_from: date | None = None, date_to: date | None = None,
+                   page: int = Query(1, ge=1, le=100000), per_page: int = Query(25, ge=1, le=100),
+                   p: Principal = Depends(require_platform("platform.audit_logs.view")),
+                   db: Session = Depends(get_db)) -> dict:
+    """Only what platform users did. What an organization's people did is not read here."""
+    where, params = ["u.organization_id IS NULL"], {}
+    if action:
+        where.append("(a.action = :a OR a.action LIKE :l ESCAPE '!')")
+        params.update(a=action, l=action.replace("_", "!_") + ".%")
+    if organization_id:
+        where.append("a.organization_id = :o")
+        params["o"] = organization_id
+    if date_from:
+        where.append("a.created_at >= :f")
+        params["f"] = date_from
+    if date_to:
+        where.append("a.created_at < :u + INTERVAL 1 DAY")
+        params["u"] = date_to
+    clause = " FROM audit_logs a JOIN users u ON u.id = a.user_id WHERE " + " AND ".join(where)
+    total = scalar(db, "SELECT COUNT(*)" + clause, **params)
+    found = rows(db, "SELECT a.id, a.action, a.organization_id, a.resource_type, a.resource_id, a.ip_address,"
+                     " a.created_at, u.email AS user_email" + clause + " ORDER BY a.id DESC LIMIT :n OFFSET :k",
+                 n=per_page, k=(page - 1) * per_page, **params)
+    for row in found:
+        row["created_at"] = row["created_at"].isoformat() + "Z"
+    return _ok({"items": found, "total": total, "page": page, "per_page": per_page})
+
+
+@router.get("/health")
+def system_health(p: Principal = Depends(require_platform("organizations.view")),
+                  db: Session = Depends(get_db)) -> dict:
+    """Whether the parts are running. No payment or organization figures."""
+    return _ok({"database": True, "version": __version__, "workers": health.workers(db)})
 
 
 @router.get("/organizations")

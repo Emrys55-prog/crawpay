@@ -12,7 +12,7 @@ from app import __version__
 from fastapi import APIRouter
 from sqlalchemy.orm import Session
 
-from app.api import (audit_log, auth, callbacks, clients, golive, merchant, organization, pages, platform, roles,
+from app.api import (audit_log, auth, callbacks, clients, golive, merchant, organization, pages, platform, reports, roles,
                      transactions, users, webhooks)
 from app.api.link import router as link_router
 from app.api.health import router as health_router
@@ -84,7 +84,7 @@ def create_app(settings: Settings | None = None, *, setup_logging: bool = True) 
     app.include_router(pages.router)
     api = APIRouter(prefix="/api/v1")
     for module in (auth, users, roles, platform, organization, clients, merchant, callbacks, webhooks, transactions,
-                   audit_log):
+                   audit_log, reports):
         api.include_router(module.router)
     api.include_router(golive.api)
     app.include_router(api)

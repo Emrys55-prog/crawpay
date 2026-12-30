@@ -12,7 +12,7 @@ from app.core.config import get_settings
 from app.core.deps import get_encryption_service
 from app.core.logging_setup import configure_logging
 from app.db.session import get_engine
-from app.services import deployment
+from app.services import deployment, health
 from app.services.mpesa.daraja import DarajaClient
 from app.services.payments import callbacks, reconcile
 
@@ -33,6 +33,7 @@ def main() -> None:
                 with Session(get_engine()) as db:
                     callbacks.process_waiting(db)
                     reconcile.run_due(db, settings, client, encryption)
+                    health.beat(db, "payment_worker")
             except Exception:
                 logging.getLogger("app.worker").exception("Payment worker pass failed")
                 if "--once" in sys.argv:

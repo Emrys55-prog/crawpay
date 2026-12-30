@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 import segno
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from sqlalchemy.orm import Session
@@ -13,7 +15,7 @@ from app.core.deps import get_encryption_service
 from app.core.errors import AppError
 from app.db.session import get_db
 from app.services.auth import audit, mfa, passwords, rbac, sessions, throttle, tokens
-from app.services.auth.db import one, run
+from app.services.auth.db import one, rows, run
 from app.services.organizations import recovery
 from app.services.security.encryption import EncryptionService
 
@@ -97,11 +99,56 @@ def session_time(request: Request, row=Depends(quiet_session)) -> dict:
     return _ok(seconds_left=max(0, min(idle_left, row["absolute_left"])), absolute_left=max(0, row["absolute_left"]))
 
 
+def _handle(session_id: str) -> str:
+    """Names a session on screen without giving out what is stored for it."""
+    return hashlib.sha256(("handle:" + session_id).encode()).hexdigest()[:16]
+
+
+def _own_sessions(db: Session, settings: Settings, p: Principal) -> list[dict]:
+    return rows(db, "SELECT id, ip_address, user_agent, created_at, last_activity FROM sessions"
+                    " WHERE user_id = :u AND expires_at > NOW() AND last_activity > NOW() - INTERVAL :s SECOND"
+                    " ORDER BY last_activity DESC", u=p.user_id,
+                s=sessions.idle_seconds(settings, p.organization_id))
+
+
+@router.get("/sessions")
+def my_sessions(request: Request, p: Principal = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    return _ok(items=[{"id": _handle(r["id"]), "current": r["id"] == p.session_id, "ip_address": r["ip_address"],
+                       "user_agent": r["user_agent"], "created_at": r["created_at"].isoformat() + "Z",
+                       "last_activity": r["last_activity"].isoformat() + "Z"}
+                      for r in _own_sessions(db, settings_of(request), p)])
+
+
+@router.post("/sessions/revoke-others")
+def revoke_others(request: Request, p: Principal = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    others = [r["id"] for r in _own_sessions(db, settings_of(request), p) if r["id"] != p.session_id]
+    for session_id in others:
+        sessions.revoke(db, session_id)
+    audit.record(db, "session.revoked", user_id=p.user_id, organization_id=p.organization_id,
+                 ip=client_ip(request), details={"count": len(others)})
+    db.commit()
+    return _ok(revoked=len(others))
+
+
+@router.delete("/sessions/{handle}")
+def revoke_session(handle: str, request: Request, p: Principal = Depends(current_user),
+                   db: Session = Depends(get_db)) -> dict:
+    for row in _own_sessions(db, settings_of(request), p):  # only ever this user's
+        if _handle(row["id"]) == handle and row["id"] != p.session_id:
+            sessions.revoke(db, row["id"])
+            audit.record(db, "session.revoked", user_id=p.user_id, organization_id=p.organization_id,
+                         ip=client_ip(request), details={"count": 1})
+            db.commit()
+            return _ok(revoked=1)
+    raise AppError(404, "NOT_FOUND", "No such session. Use Sign out to end this one.")
+
+
 @router.get("/me")
 def me(request: Request, p: Principal = Depends(pending_session), db: Session = Depends(get_db)) -> dict:
     settings = settings_of(request)
     info = _session_info(settings, p.token, p.mfa_pending, db, p.user_id)
     info["environment"] = settings.payment_environment
+    info["support_email"] = settings.support_email or None
     return _ok(user={"id": p.user_id, "name": p.name, "email": p.email, "organization_id": p.organization_id},
                permissions=sorted(p.permissions), **info)
 

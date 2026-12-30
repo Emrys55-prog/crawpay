@@ -126,3 +126,33 @@ def export_csv(db: Session, organization_id: int, **filters) -> tuple[str, int]:
         writer.writerow([_cell(v) for v in (r["id"], when, r["client"], r["merchant_reference"], mask(r["phone"]),
                                             int(r["amount"]), r["status"], r["outcome_reason"], r["receipt_number"])])
     return out.getvalue(), len(found)
+
+
+ATTENTION_MINUTES = 10
+
+
+def attention(db: Session, organization_id: int) -> dict:
+    """Payments whose outcome is unknown or overdue, and webhooks that gave up."""
+    found = rows(db, f"{_LIST} WHERE t.organization_id = :o AND t.status = 'PENDING'"
+                     " AND (s.status = 'UNKNOWN' OR t.created_at < NOW() - INTERVAL :m MINUTE)"
+                     " ORDER BY t.created_at LIMIT 100", o=organization_id, m=ATTENTION_MINUTES)
+    webhooks = scalar(db, "SELECT COUNT(*) FROM webhook_deliveries WHERE organization_id = :o"
+                          " AND status = 'EXHAUSTED'", o=organization_id)
+    return {"payments": [_public(r) for r in found], "failed_webhooks": webhooks}
+
+
+def deliveries(db: Session, organization_id: int, transaction_id: int) -> list[dict]:
+    detail(db, organization_id, transaction_id)  # 404 for another organization's
+    found = rows(db, "SELECT id, client_id, event, status, attempts, last_http_status, last_error, created_at,"
+                     " delivered_at FROM webhook_deliveries WHERE organization_id = :o AND transaction_id = :t"
+                     " ORDER BY id", o=organization_id, t=transaction_id)
+    return [{**r, "created_at": stamp(r["created_at"]), "delivered_at": stamp(r["delivered_at"])} for r in found]
+
+
+def receipt(db: Session, organization_id: int, transaction_id: int) -> dict:
+    found = detail(db, organization_id, transaction_id)
+    if found["status"] != "SUCCESS":
+        raise AppError(409, "NOT_PAID", "Only a successful payment has a receipt.")
+    name = scalar(db, "SELECT name FROM organizations WHERE id = :o", o=organization_id)
+    keys = ("id", "receipt_number", "amount", "phone", "merchant_reference", "client", "created_at", "confirmed_at")
+    return {"organization": name, **{k: found[k] for k in keys}}

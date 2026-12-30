@@ -12,6 +12,7 @@ from app.api.security import Principal, client_ip, require, require_client_admin
 from app.core.deps import get_credential_service
 from app.core.errors import AppError
 from app.db.session import get_db
+from app.services.auth.db import rows
 from app.services.auth import audit
 from app.services.mpesa.credentials import OrganizationCredentialService
 from app.services.organizations import deletion, recovery, registry
@@ -23,6 +24,22 @@ Environment = Literal["sandbox", "production"]
 
 def _ok(data) -> dict:
     return {"success": True, "data": data}
+
+
+@router.get("/setup")
+def setup_checklist(request: Request, p: Principal = Depends(require("organization.view")),
+                    db: Session = Depends(get_db)) -> dict:
+    """What a new organization still has to do before its first payment."""
+    params = {"o": p.organization_id, "e": settings_of(request).payment_environment}
+    checks = {
+        "credentials": "SELECT 1 FROM organization_credentials WHERE organization_id = :o AND environment = :e AND is_active = 1",
+        "client": "SELECT 1 FROM clients WHERE organization_id = :o AND environment = :e AND status = 'active'",
+        "webhook": "SELECT 1 FROM merchant_webhooks w JOIN clients c ON c.id = w.client_id"
+                   " WHERE c.organization_id = :o AND c.environment = :e AND w.is_active = 1",
+        "first_payment": "SELECT 1 FROM transactions t JOIN clients c ON c.id = t.client_id"
+                         " WHERE t.organization_id = :o AND c.environment = :e AND t.status = 'SUCCESS'"}
+    done = {name: bool(rows(db, sql + " LIMIT 1", **params)) for name, sql in checks.items()}
+    return {"success": True, "data": {"steps": done, "complete": all(done.values())}}
 
 
 @router.get("")
