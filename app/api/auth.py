@@ -6,7 +6,7 @@ import segno
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from sqlalchemy.orm import Session
 
-from app.api.schemas import (ChangePasswordIn, LoginIn, MfaVerifyIn, PasswordIn, RecoveryConfirmIn, RecoveryRequestIn,
+from app.api.schemas import (ChangePasswordIn, LoginIn, MfaVerifyIn, PasswordIn, RecoveryCodesIn, RecoveryConfirmIn, RecoveryRequestIn,
                              SetupIn)
 from app.api.security import (Principal, client_ip, current_user, pending_session, quiet_session,
                               same_origin, settings_of)
@@ -148,8 +148,16 @@ def me(request: Request, p: Principal = Depends(pending_session), db: Session = 
     settings = settings_of(request)
     info = _session_info(settings, p.token, p.mfa_pending, db, p.user_id)
     info["environment"] = settings.payment_environment
+    info["simulation_available"] = not settings.is_production and settings.payment_environment == "sandbox"
     info["support_email"] = settings.support_email or None
-    return _ok(user={"id": p.user_id, "name": p.name, "email": p.email, "organization_id": p.organization_id},
+    info["api_docs_url"] = "/docs" if not settings.is_production else None
+    org = (one(db, "SELECT name FROM organizations WHERE id = :o", o=p.organization_id)
+           if p.organization_id is not None and not p.mfa_pending else None)
+    role_names = (rows(db, "SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id"
+                       " WHERE ur.user_id = :u AND r.organization_id <=> :o ORDER BY r.name",
+                       u=p.user_id, o=p.organization_id) if not p.mfa_pending else [])
+    return _ok(user={"id": p.user_id, "name": p.name, "email": p.email, "organization_id": p.organization_id,
+                     "organization_name": org["name"] if org else None, "roles": [r["name"] for r in role_names]},
                permissions=sorted(p.permissions), **info)
 
 
@@ -254,6 +262,25 @@ def mfa_verify(body: MfaVerifyIn, request: Request, response: Response, p: Princ
                  organization_id=p.organization_id, ip=ip)
     db.commit()
     return _ok(csrf_token=sessions.csrf_token(settings, token), recovery_codes=codes)
+
+
+@router.post("/mfa/recovery-codes")
+def regenerate_recovery_codes(body: RecoveryCodesIn, request: Request, p: Principal = Depends(current_user),
+                              db: Session = Depends(get_db)) -> dict:
+    if not mfa.enrolled(db, p.user_id):
+        raise AppError(409, "MFA_NOT_ENROLLED", "Set up an authenticator first.")
+    _check_current(db, request, p, body.password)
+    ip = client_ip(request)
+    attempt = throttle.begin_attempt(db, f"mfa:{p.user_id}", ip)
+    if not mfa.verify_code(db, _encryption(request), p.user_id, body.code):
+        audit.record(db, "mfa.failed", user_id=p.user_id, organization_id=p.organization_id, ip=ip)
+        db.commit()
+        raise AppError(401, "INVALID_CODE", "Enter a fresh authenticator code.")
+    throttle.mark_success(db, attempt)
+    codes = mfa.new_recovery_codes(db, p.user_id)
+    audit.record(db, "mfa.recovery_codes_regenerated", user_id=p.user_id, organization_id=p.organization_id, ip=ip)
+    db.commit()
+    return _ok(recovery_codes=codes)
 
 
 @router.post("/recovery-request", status_code=202)

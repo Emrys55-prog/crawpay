@@ -43,6 +43,10 @@ class MfaVerifyIn(_Strict):
     recovery_code: str | None = Field(default=None, min_length=32, max_length=32, pattern=r"^[0-9a-fA-F]{32}$")
 
 
+class RecoveryCodesIn(PasswordIn):
+    code: str = Field(pattern=r"^\d{6}$")
+
+
 class UserCreateIn(_Strict):
     name: str = Field(min_length=1, max_length=150)
     email: EmailStr
@@ -177,3 +181,8 @@ class DashboardPushIn(_Strict):
     amount: StrictInt = Field(ge=1, le=250_000)
     reference: Annotated[str, StringConstraints(min_length=1, max_length=95, pattern=r"^[^\x00-\x1f\x7f]+$")]
     account_reference: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9]{1,12}$")] = "Payment"
+
+
+class SimulationIn(_Strict):
+    client_id: StrictInt = Field(ge=1)
+    amount: StrictInt = Field(ge=1, le=250_000)

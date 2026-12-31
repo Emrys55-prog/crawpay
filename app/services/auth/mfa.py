@@ -50,6 +50,10 @@ def verify_code(db: Session, enc: EncryptionService, user_id: int, code: str) ->
 
 def confirm(db: Session, user_id: int) -> list[str]:
     run(db, "UPDATE user_mfa SET confirmed_at = NOW() WHERE user_id = :u", u=user_id)
+    return new_recovery_codes(db, user_id)
+
+
+def new_recovery_codes(db: Session, user_id: int) -> list[str]:
     run(db, "DELETE FROM mfa_recovery_codes WHERE user_id = :u", u=user_id)
     codes = [secrets.token_hex(16) for _ in range(RECOVERY_CODES)]  # 128 bits each
     for code in codes:

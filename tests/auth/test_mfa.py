@@ -1,4 +1,5 @@
 import pyotp
+import time
 
 from tests.auth.conftest import PW, Client, login
 
@@ -52,6 +53,24 @@ def test_recovery_codes_work_once(mfa_app, org, world):
     assert c.post("/auth/mfa/verify", {"recovery_code": code}).status_code == 200
     c = login(mfa_app, org.admin)
     assert c.post("/auth/mfa/verify", {"recovery_code": code}).status_code == 401
+
+
+def test_regeneration_requires_password_and_fresh_totp_and_revokes_old_codes(mfa_app, org):
+    c = login(mfa_app, org.admin)
+    secret, enrolled = _enrol(c)
+    c.csrf = enrolled.json()["data"]["csrf_token"]
+    old_code = enrolled.json()["data"]["recovery_codes"][0]
+    totp = pyotp.TOTP(secret)
+    fresh = totp.at(time.time() + 30)
+    assert c.post("/auth/mfa/recovery-codes", {"password": "wrong", "code": fresh}).status_code == 401
+    assert c.post("/auth/mfa/recovery-codes", {"password": PW, "code": totp.now()}).status_code == 401
+    result = c.post("/auth/mfa/recovery-codes", {"password": PW, "code": fresh})
+    assert result.status_code == 200
+    codes = result.json()["data"]["recovery_codes"]
+    assert len(codes) == 10 and old_code not in codes
+    pending = login(mfa_app, org.admin)
+    assert pending.post("/auth/mfa/verify", {"recovery_code": old_code}).status_code == 401
+    assert pending.post("/auth/mfa/verify", {"recovery_code": codes[0]}).status_code == 200
 
 
 def test_either_a_code_or_a_recovery_code_not_both_or_neither(mfa_app, org):

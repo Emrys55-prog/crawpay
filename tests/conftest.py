@@ -11,9 +11,11 @@ from app.db.session import get_engine
 @pytest.fixture(scope="session")
 def engine():
     try:
-        get_settings()
+        settings = get_settings()
     except ValidationError as exc:
         pytest.skip(f"database settings missing (.env / DB_* variables): {exc.error_count()} problem(s)")
+    if settings.is_production or settings.payment_environment != "sandbox":
+        pytest.skip("Database tests require a development or testing configuration.")
     eng = get_engine()
     try:
         with eng.connect():

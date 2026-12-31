@@ -6,46 +6,14 @@
 `late` sends "no response" first and then a success, the order your site must cope with.
 """
 import argparse
-import secrets
-from datetime import datetime, timezone
-
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.session import get_engine
 from app.services import deployment
-from app.services.auth.db import one, run
+from app.services.auth.db import one
 from app.services.payments import results
-
-
-def create(db: Session, organization_id: int, client_id: int, amount: int, age: int) -> int:
-    reference = "SIM-" + secrets.token_hex(4).upper()
-    request_id = run(
-        db, "INSERT INTO stk_requests (organization_id, client_id, environment, merchant_reference,"
-            " idempotency_key, request_hash, phone, amount, account_reference, transaction_desc, status,"
-            " callback_token, created_at) VALUES (:o, :c, 'sandbox', :r, :k, :h, '254700000000', :a, 'Simulated',"
-            " 'Simulated', 'ACCEPTED', :t, NOW() - INTERVAL :g SECOND)",
-        o=organization_id, c=client_id, r=reference, k=secrets.token_hex(12), h=secrets.token_hex(32),
-        a=amount, t=secrets.token_hex(32), g=age).lastrowid
-    run(db, "INSERT INTO transactions (organization_id, client_id, stk_request_id, merchant_reference, phone,"
-            " amount) VALUES (:o, :c, :s, :r, '254700000000', :a)",
-        o=organization_id, c=client_id, s=request_id, r=reference, a=amount)
-    return request_id
-
-
-def settle(db: Session, request_id: int, outcome: str) -> None:
-    if outcome == "late":
-        results.apply_failure(db, results.lock(db, request_id), 1037, "Simulated: no response")
-        db.commit()
-        outcome = "success"
-    row = results.lock(db, request_id)
-    if outcome == "success":
-        results.apply_success(db, {**row, "callback_receipt": "SIM" + secrets.token_hex(4).upper(),
-                                   "callback_paid_at": datetime.now(timezone.utc).replace(tzinfo=None)},
-                              "Simulated success")
-    else:
-        results.apply_failure(db, row, {"failed": 1, "cancelled": 1032}[outcome], f"Simulated: {outcome}")
-    db.commit()
+from app.services.payments.simulation import create, settle
 
 
 def main() -> None:

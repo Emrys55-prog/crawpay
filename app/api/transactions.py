@@ -9,14 +9,14 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.api.merchant import _encryption
-from app.api.schemas import DashboardPushIn
+from app.api.schemas import DashboardPushIn, SimulationIn
 from app.api.security import Principal, client_ip, deny, require, settings_of
 from app.core.errors import AppError, error_body
 from app.db.session import get_db
 from app.services.auth import audit
 from app.services.clients import registry
 from app.services.clients.authentication import Merchant
-from app.services.payments import dashboard, stk
+from app.services.payments import dashboard, simulation, stk
 from app.services.security.encryption import EncryptionService
 
 router = APIRouter(prefix="/transactions", tags=["payments"])
@@ -70,6 +70,24 @@ def export(request: Request, f: dict = Depends(filters),
     db.commit()
     return Response(content, media_type="text/csv; charset=utf-8", headers={
         "Content-Disposition": f'attachment; filename="payments-{dashboard.today().isoformat()}.csv"'})
+
+
+@router.post("/simulate", status_code=201)
+def simulate_payment(body: SimulationIn, request: Request,
+                     idempotency_key: str = Header(..., alias="Idempotency-Key", pattern=r"^[0-9a-f-]{36}$"),
+                     p: Principal = Depends(require("payments.initiate")), db: Session = Depends(get_db)) -> dict:
+    """Record a development sandbox payment without contacting M-Pesa."""
+    settings = settings_of(request)
+    if settings.is_production or settings.payment_environment != "sandbox":
+        raise AppError(404, "NOT_FOUND", "Not found.")
+    payment_id, created = simulation.successful(db, p.organization_id, body.client_id, body.amount,
+                                               "dashboard-sim-" + idempotency_key)
+    if created:
+        audit.record(db, "payment.simulated", user_id=p.user_id, organization_id=p.organization_id,
+                     resource_type="transaction", resource_id=payment_id, ip=client_ip(request),
+                     details={"amount": body.amount, "client_id": body.client_id})
+    db.commit()
+    return _ok({"id": payment_id})
 
 
 @router.post("", status_code=202)
