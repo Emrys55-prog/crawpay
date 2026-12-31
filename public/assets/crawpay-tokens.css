@@ -1,0 +1,35 @@
+:root {
+  --cp-bg-canvas: #070b14;
+  --cp-bg-sidebar: #090e1a;
+  --cp-bg-card: #0f1726;
+  --cp-bg-input: #0a101c;
+  --cp-bg-elevated: #141e30;
+  --cp-border-subtle: rgba(255, 255, 255, .06);
+  --cp-border-default: rgba(255, 255, 255, .09);
+  --cp-border-gold: rgba(243, 210, 130, .24);
+  --cp-border-gold-strong: #e2b857;
+  --cp-gold-light: #f5d58e;
+  --cp-gold-base: #e2b857;
+  --cp-gold-deep: #d4a446;
+  --cp-gold-gradient: linear-gradient(135deg, #f5d58e, #d4a446);
+  --cp-gold-wash: rgba(243, 210, 130, .09);
+  --cp-gold-ring: 0 0 0 3px rgba(226, 184, 87, .16);
+  --cp-text-primary: #f8fafc;
+  --cp-text-secondary: #cbd5e1;
+  --cp-text-muted: #94a3b8;
+  --cp-text-dim: #8190a5;
+  --cp-font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --cp-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --cp-success-bg: rgba(16, 185, 129, .14);
+  --cp-success-border: rgba(16, 185, 129, .28);
+  --cp-success-text: #6ee7b7;
+  --cp-danger-bg: rgba(239, 68, 68, .14);
+  --cp-danger-border: rgba(239, 68, 68, .28);
+  --cp-danger-text: #fca5a5;
+  --cp-radius-sm: 8px;
+  --cp-radius-md: 10px;
+  --cp-radius-lg: 14px;
+  --cp-radius-xl: 16px;
+  --cp-sidebar-width: 244px;
+  --cp-topbar-height: 64px;
+}

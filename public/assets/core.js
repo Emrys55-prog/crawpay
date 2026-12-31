@@ -60,6 +60,8 @@ export function input(f) {
     control = el(f.type === "textarea" ? "textarea" : "input", { name: f.name, required: f.required });
     if (f.type && f.type !== "textarea") control.type = f.type;
     if (f.maxlength) control.maxLength = f.maxlength;
+    if (f.min !== undefined) control.min = f.min;
+    if (f.max !== undefined) control.max = f.max;
     control.autocomplete = f.autocomplete || (f.type === "password" ? "current-password" : "off");
   }
   if (f.value !== undefined && f.value !== null) control.value = f.value;
@@ -73,6 +75,7 @@ export function form(fields, submitLabel, action, extra = []) {
   const node = el("form", {
     onsubmit: async (event) => {
       event.preventDefault();
+      if (button.disabled) return;
       button.disabled = true;
       message.textContent = "";
       const values = Object.fromEntries(new FormData(node));
@@ -92,12 +95,12 @@ export function form(fields, submitLabel, action, extra = []) {
   return node;
 }
 
-export function ask(title, fields, submitLabel, action) {
+export function ask(title, fields, submitLabel, action, description = "") {
   // A second dialog (password) may open over the first, so each call makes its own.
   return new Promise((resolve, reject) => {
     let done = false;
     const box = el("dialog", { onclose: () => { box.remove(); if (!done) reject(new Error("Cancelled.")); } });
-    box.append(el("h2", {}, title), form(fields, submitLabel, async (v) => {
+    box.append(el("h2", {}, title), ...(description ? [el("p", { class: "muted" }, description)] : []), form(fields, submitLabel, async (v) => {
       const result = await action(v);
       done = true;
       box.close();
@@ -128,9 +131,21 @@ export const confirmThen = (question, label, action) => ask(question, [], label,
 
 export function table(headings, rows, empty) {
   if (!rows.length) return el("p", { class: "muted" }, empty);
+  const numeric = (heading) => /^(amount|total|takings)$/i.test(heading);
   return el("div", { class: "scroll" }, el("table", {},
-    el("thead", {}, el("tr", {}, headings.map((h) => el("th", {}, h)))),
-    el("tbody", {}, rows.map((cells) => el("tr", {}, cells.map((c) => el("td", {}, c)))))));
+    el("thead", {}, el("tr", {}, headings.map((h) => el("th", { class: numeric(h) ? "num" : "" }, h)))),
+    el("tbody", {}, rows.map((cells) => el("tr", {}, cells.map((c, i) =>
+      el("td", { class: numeric(headings[i]) ? "num" : "" }, c)))))));
+}
+
+export function paymentStatus(status) {
+  const labels = {
+    SUCCESS: ["Paid", "✓", "success"], PENDING: ["Pending", "…", "warning"],
+    FAILED: ["Failed", "✕", "danger"], CANCELLED: ["Cancelled", "⊘", "muted"],
+    TIMEOUT: ["Timed out", "◷", "muted"],
+  };
+  const [label, symbol, tone] = labels[status] || ["Unknown: do not resend", "…", "warning"];
+  return el("span", { class: "status status-" + tone }, symbol + " " + label);
 }
 
 export const facts = (pairs) => el("dl", {}, pairs.filter(([, v]) => v !== null && v !== undefined && v !== "")

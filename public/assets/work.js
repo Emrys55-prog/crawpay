@@ -1,5 +1,5 @@
 // Payments, merchant clients and their webhooks.
-import { api, ask, button, can, confirmThen, el, facts, form, input, money, notice, pager, secretBox, state, table, when } from "./core.js";
+import { api, ask, button, can, confirmThen, el, facts, form, input, money, notice, pager, paymentStatus, state, table, when } from "./core.js?v=d8-1";
 
 const reload = () => window.dispatchEvent(new Event("refresh"));
 const STATUSES = ["PENDING", "SUCCESS", "FAILED", "CANCELLED", "TIMEOUT"];
@@ -10,19 +10,56 @@ function query(extra = {}) {
 }
 
 async function prompt(clients) {
-  // One key per dialog: pressing Send twice cannot prompt the customer twice.
+  // One key per dialog prevents duplicate prompts on retry.
   const key = crypto.randomUUID();
-  await ask("Send an M-Pesa prompt", [
+  const box = el("dialog", { class: "mpesa-dialog", "aria-labelledby": "mpesa-title", onclose: () => box.remove() });
+  const close = el("button", { type: "button", class: "mpesa-close", "aria-label": "Close", onclick: () => box.close() }, "×");
+  const content = form([
     { name: "client_id", label: "Client", options: clients.filter((c) => c.status === "active").map((c) => [c.id, c.name]), required: true },
     { name: "phone", label: "Customer phone", type: "tel", required: true },
-    { name: "amount", label: "Amount in whole shillings", type: "number", required: true },
-    { name: "reference", label: "Your reference (DASH- is added)", required: true, maxlength: 95 },
+    { name: "amount", label: "Amount", type: "number", min: 1, max: 250000, required: true },
+    { name: "reference", label: "Your reference", required: true, maxlength: 95 },
   ], "Send prompt", async (v) => {
+    const phone = normaliseLocalPhone(v.phone);
+    if (!/^[17]\d{8}$/.test(phone)) throw new Error("Enter a valid Kenyan mobile number.");
+    v.phone = "254" + phone;
     v.client_id = Number(v.client_id);
     await api("POST", "/transactions", v, { headers: { "Idempotency-Key": key } });
+    box.close();
+    notice("Prompt sent. The customer has not paid yet; refresh to see the result.");
+    reload();
+  }, [el("button", { type: "button", class: "plain", onclick: () => box.close() }, "Cancel")]);
+  content.classList.add("mpesa-form");
+  if (!clients.some((c) => c.status === "active")) {
+    content.querySelector('button[type="submit"]').disabled = true;
+    content.querySelector(".row").before(el("p", { class: "muted" }, "An active client is required to send a prompt."));
+  }
+  const phone = content.elements.phone;
+  phone.addEventListener("input", () => {
+    const value = phone.value.replace(/[\s()-]/g, "");
+    if (/^(?:\+?254|0)[17]\d{8}$/.test(value)) phone.value = normaliseLocalPhone(value);
   });
-  notice("Prompt sent. The customer has not paid yet; refresh to see the result.");
-  reload();
+  phone.autocomplete = "tel-national";
+  phone.inputMode = "tel";
+  content.elements.amount.step = "1";
+  for (const [name, prefix, placeholder] of [["phone", "+254", "7XX XXX XXX"], ["amount", "KSh", "1,000"], ["reference", "DASH-", "INV-1042"]]) {
+    const control = content.elements[name];
+    control.placeholder = placeholder;
+    const group = el("span", { class: "mpesa-input-group" });
+    control.replaceWith(group);
+    group.append(el("span", { class: "mpesa-prefix", "aria-hidden": "true" }, prefix), control);
+  }
+  if (state.me.environment === "sandbox") {
+    content.querySelector(".row").before(el("p", { class: "mpesa-sandbox-note" }, "Test STK push · Check the selected client’s sandbox configuration before sending."));
+  }
+  box.append(el("div", { class: "mpesa-header" }, el("div", {}, el("h2", { id: "mpesa-title" }, "Send an M-Pesa prompt"),
+    el("p", { class: "muted" }, "Trigger an STK push to your customer’s phone.")), close), content);
+  document.body.append(box);
+  box.showModal();
+}
+
+function normaliseLocalPhone(value) {
+  return value.replace(/[\s()-]/g, "").replace(/^(?:\+?254|0)/, "");
 }
 
 async function download() {
@@ -45,21 +82,50 @@ export async function payments() {
     Object.assign(filters, { status: "", client_id: "", date_from: "", date_to: "", q: "" }, v, { page: 1 });
     reload();
   });
-  search.classList.add("row");
+  search.classList.add("payment-filters");
+  const filtered = ["status", "client_id", "date_from", "date_to", "q"].some((key) => filters[key]);
+  const clear = () => {
+    for (const key of ["status", "client_id", "date_from", "date_to", "q"]) delete filters[key];
+    filters.page = 1;
+    reload();
+  };
+  const headings = ["Receipt / ID", "Customer", "Amount", "Status", "Date"];
+  const rows = data.items.map((t) => {
+    const id = t.receipt_number || "#" + t.id;
+    return el("tr", {},
+      el("td", {}, can("transactions.view_details") ? el("a", { href: "#payments/" + t.id }, id) : id,
+        el("small", { class: "payment-secondary" }, t.merchant_reference)),
+      el("td", {}, t.phone, el("small", { class: "payment-secondary" }, t.client)),
+      el("td", { class: "num" }, money(t.amount)), el("td", {}, paymentStatus(t.status)), el("td", {}, when(t.created_at)));
+  });
+  if (!rows.length) {
+    const empty = el("div", { class: "payments-empty" },
+      el("span", { class: "payment-empty-icon", "aria-hidden": "true" }, el("span", { class: "icon icon-receipt-text" })),
+      el("h2", {}, filtered ? "No matching payments" : "No payments yet"),
+      el("p", { class: "muted" }, filtered ? "Try changing or clearing your filters." : "Payments will appear here when a customer completes a prompt."),
+      filtered ? button("Clear filters", clear) : can("payments.initiate") && button(state.me.environment === "sandbox" ? "Send a test prompt" : "Send a prompt", () => prompt(clients), ""));
+    rows.push(el("tr", {}, el("td", { colSpan: headings.length, class: "payment-empty-cell" }, empty)));
+  }
+  const pages = Math.max(1, Math.ceil(data.total / data.per_page));
+  const go = (page) => { filters.page = page; reload(); };
+  const footer = el("div", { class: "payment-pagination" },
+    el("span", { class: "muted" }, `${data.total} in total`),
+    el("div", { class: "payment-page-controls" },
+      el("span", { class: "muted" }, `Page ${data.page} of ${pages}`),
+      el("button", { type: "button", class: "plain", disabled: data.page <= 1, onclick: () => go(data.page - 1) }, "Previous"),
+      el("button", { type: "button", class: "plain", disabled: data.page >= pages, onclick: () => go(data.page + 1) }, "Next")));
   return [el("h1", {}, "Payments"),
-    el("div", { class: "row" }, can("payments.initiate") && button("Send a prompt", () => prompt(clients), ""),
+    el("div", { class: "page-actions" }, can("payments.initiate") && button("Send a prompt", () => prompt(clients), ""),
       can("transactions.export") && button("Export CSV", download)),
-    search,
-    table(["When", "Client", "Reference", "Phone", "Amount", "Status", "Receipt"], data.items.map((t) => [
-      can("transactions.view_details") ? el("a", { href: "#payments/" + t.id }, when(t.created_at)) : when(t.created_at),
-      t.client, t.merchant_reference, t.phone, money(t.amount), t.status, t.receipt_number || ""]),
-    "No payments match. Clear a filter or send a prompt."),
-    pager(data, (page) => { filters.page = page; reload(); })];
+    el("section", { class: "payments-card", "aria-label": "Payments list" }, search,
+      el("div", { class: "payment-table-scroll" }, el("table", {},
+        el("thead", {}, el("tr", {}, headings.map((h) => el("th", { scope: "col", class: h === "Amount" ? "num" : "" }, h)))),
+        el("tbody", {}, rows))), footer)];
 }
 
 export async function payment(id) {
   const t = await api("GET", "/transactions/" + id);
-  return [el("p", {}, el("a", { href: "#payments" }, "All payments")), el("h1", {}, money(t.amount) + " " + t.status),
+  return [el("p", {}, el("a", { href: "#payments" }, "All payments")), el("h1", {}, money(t.amount), " ", paymentStatus(t.status)),
     facts([["ID", t.id], ["Client", t.client], ["Merchant reference", t.merchant_reference],
       ["Account reference", t.account_reference], ["Phone", t.phone], ["Receipt", t.receipt_number],
       ["Request", t.request_status], ["Outcome", t.outcome_reason], ["Result code", t.result_code],
@@ -67,24 +133,139 @@ export async function payment(id) {
       ["Started", when(t.created_at)], ["Confirmed", when(t.confirmed_at)], ["Last changed", when(t.updated_at)]])];
 }
 
-export async function clients() {
-  const data = await api("GET", "/clients?per_page=100");
-  const created = el("div");
-  const add = () => ask("New client", [{ name: "name", label: "Name", required: true, maxlength: 150 },
-    { name: "website_url", label: "Website (optional)", maxlength: 255 }], "Create client", async (v) => {
-    const c = await api("POST", "/clients", { ...v, environment: state.me.environment });
-    created.replaceChildren(el("p", {}, "Key ID: ", el("code", {}, c.api_key_id)), secretBox("API secret", c.api_secret));
+function copyValue(value, label = "Copy", withIcon = false) {
+  const content = () => withIcon ? [el("span", { class: "icon icon-copy", "aria-hidden": "true" }), label] : [label];
+  const node = el("button", { type: "button", class: "plain credential-copy", onclick: async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      node.textContent = "Copied!";
+    } catch {
+      node.textContent = "Copy failed";
+    }
+    setTimeout(() => { node.replaceChildren(...content()); }, 2000);
+  } }, ...content());
+  node.setAttribute("aria-live", "polite");
+  return node;
+}
+
+function maskedKey(value) {
+  const match = /^((?:sk|mk)_(?:test|live)_)/.exec(value);
+  return (match ? match[1] : "") + "••••••••••••" + value.slice(-4);
+}
+
+function revealCredential(title, subtitle, fields, environment) {
+  const box = el("dialog", { class: "credential-dialog", "aria-labelledby": "credential-title" });
+  const preventUnload = (event) => { event.preventDefault(); event.returnValue = ""; };
+  const ack = el("input", { type: "checkbox" });
+  const done = el("button", { type: "button", disabled: true, onclick: () => {
+    box.close();
+    window.removeEventListener("beforeunload", preventUnload);
+    box.remove();
+    reload();
+  } }, "Done");
+  ack.addEventListener("change", () => { done.disabled = !ack.checked; });
+  const rows = fields.filter(([, value]) => value).map(([label, value, secret]) => {
+    const code = el("code", {}, secret ? maskedKey(value) : value);
+    let visible = false;
+    const toggle = el("button", { type: "button", class: "plain", onclick: () => {
+      visible = !visible;
+      code.textContent = visible ? value : maskedKey(value);
+      toggle.textContent = visible ? "Hide" : "Show";
+      toggle.setAttribute("aria-pressed", String(visible));
+    }, "aria-pressed": "false" }, "Show");
+    return el("div", { class: "credential-field" }, el("strong", {}, label),
+      el("div", { class: "credential-row" }, code, secret && toggle, copyValue(value)));
   });
-  return [el("h1", {}, "Clients"), el("div", { class: "row" }, can("clients.create") && button("New client", add, "")), created,
-    table(["Name", "Key ID", "Status", "Last used"], data.items.map((c) => [
-      el("a", { href: "#clients/" + c.id }, c.name), el("code", {}, c.api_key_id), c.status, when(c.last_used_at) || "Never"]),
-    "No clients yet. Create one to get an API key.")];
+  box.addEventListener("cancel", (event) => event.preventDefault());
+  box.append(el("div", { class: "credential-heading" }, el("h2", { id: "credential-title" }, title),
+    environment && el("span", { class: "client-env" }, environment)), el("p", { class: "muted" }, subtitle),
+    el("p", { class: "credential-warning" }, "Save the secret securely now. It will not be shown again after you close this window."),
+    ...rows, el("label", { class: "check credential-ack" }, ack, "I have copied and stored this secret securely"), done);
+  document.body.append(box);
+  window.addEventListener("beforeunload", preventUnload);
+  box.showModal();
+}
+
+function newClient() {
+  const environment = state.me.environment;
+  const box = el("dialog", { class: "client-dialog", "aria-labelledby": "new-client-title" });
+  let busy = false;
+  const close = () => { if (!busy) box.close(); };
+  const closeButton = el("button", { type: "button", class: "mpesa-close", "aria-label": "Close", onclick: close }, "×");
+  const cancel = el("button", { type: "button", class: "plain", onclick: close }, "Cancel");
+  const content = form([{ name: "name", label: "Name", required: true, maxlength: 150 },
+    { name: "website_url", label: "Website" }], "Create client", async (values) => {
+    const website = values.website_url?.trim();
+    if (website) {
+      const url = new URL("https://" + website.replace(/^https:\/\//i, ""));
+      if (!url.hostname || url.username || url.password || /\s/.test(website) || /^http:/i.test(website)) {
+        throw new Error("Enter a valid HTTPS website address.");
+      }
+      values.website_url = url.href;
+    } else delete values.website_url;
+    busy = true;
+    closeButton.disabled = cancel.disabled = true;
+    try {
+      const c = await api("POST", "/clients", { ...values, environment });
+      busy = false;
+      box.close();
+      revealCredential("Client created", c.name + " is ready for API requests.",
+        [["Client ID", c.api_key_id, false], ["Secret API key", c.api_secret, true]], c.environment);
+    } finally {
+      busy = false;
+      closeButton.disabled = cancel.disabled = false;
+    }
+  }, [cancel]);
+  content.classList.add("mpesa-form", "client-form");
+  content.elements.name.placeholder = "e.g. Acme Checkout KE";
+  const website = content.elements.website_url;
+  website.placeholder = "pay.yourdomain.co.ke";
+  website.maxLength = 247;
+  const label = website.parentElement;
+  label.firstChild.textContent = "Website";
+  const group = el("span", { class: "mpesa-input-group" });
+  website.replaceWith(group);
+  group.append(el("span", { class: "mpesa-prefix", "aria-hidden": "true" }, "https://"), website);
+  label.prepend(el("span", { class: "optional-tag" }, "Optional"));
+  content.querySelector(".row").before(el("p", { class: "mpesa-sandbox-note" },
+    `Creating a client immediately generates a ${environment === "sandbox" ? "Sandbox" : "Live"} API key pair.`));
+  box.addEventListener("cancel", (event) => { if (busy) event.preventDefault(); });
+  box.addEventListener("close", () => box.remove());
+  box.append(el("div", { class: "mpesa-header" }, el("div", {}, el("h2", { id: "new-client-title" }, "New client"),
+    el("p", { class: "muted" }, `Generate ${environment === "sandbox" ? "sandbox" : "live"} API credentials for a merchant integration.`)), closeButton), content);
+  document.body.append(box);
+  box.showModal();
+}
+
+let clientPage = 1;
+export async function clients() {
+  const data = await api("GET", `/clients?per_page=100&page=${clientPage}`);
+  const create = () => newClient();
+  const nodes = [el("h1", {}, "Clients"), el("p", { class: "clients-subtitle muted" },
+    "Manage merchant applications, API keys, and webhook endpoints."),
+    el("div", { class: "page-actions" }, can("clients.create") && button("New client", create, ""))];
+  if (!data.items.length) {
+    nodes.push(el("section", { class: "clients-empty" },
+      el("span", { class: "client-empty-mark", "aria-hidden": "true" }, el("span", { class: "icon icon-code-xml" })),
+      el("h2", {}, "No merchant clients yet"), el("p", { class: "muted" },
+        state.me.environment === "sandbox" ? "Create a client to generate your sandbox API keys and start triggering M-Pesa STK pushes."
+          : "Create a client to generate live API credentials for your merchant integration."),
+      can("clients.create") && button("+ Create your first client", create, "")));
+  } else {
+    nodes.push(el("div", { class: "client-cards" }, data.items.map((c) => el("article", { class: "client-card" },
+      el("div", { class: "client-card-heading" }, el("h2", {}, el("a", { href: "#clients/" + c.id }, c.name)),
+        el("span", { class: "client-env" }, c.environment === "sandbox" ? "SANDBOX" : "LIVE")),
+      el("p", { class: "muted" }, "API key ID"), el("div", { class: "credential-row" }, el("code", {}, maskedKey(c.api_key_id)), copyValue(c.api_key_id, "Copy", true)),
+      el("div", { class: "client-card-footer" }, el("span", { class: "muted" }, c.status),
+        el("a", { class: "button-link", href: "#clients/" + c.id }, "Configure"))))));
+    if (data.total > data.per_page) nodes.push(pager(data, (page) => { clientPage = page; reload(); }));
+  }
+  return nodes;
 }
 
 export async function client(id) {
   const [c, hook] = await Promise.all([api("GET", "/clients/" + id), api("GET", `/clients/${id}/webhook`)]);
   const base = "/clients/" + id;
-  const shown = el("div");
   const act = (label, question, path, body, style) => button(label, async () => {
     await confirmThen(question, label, () => api("POST", base + path, body));
     reload();
@@ -93,14 +274,16 @@ export async function client(id) {
     const result = await ask("New " + what, [{ name: "keep", label: "The old one", options:
       [["yes", "Keeps working for 24 hours"], ["no", "Stops now"]] }], "Create it",
     (v) => api("POST", base + path, { keep_old_secret: v.keep === "yes" }));
-    shown.replaceChildren(secretBox("New " + what, result.api_secret || result.signing_secret));
+    revealCredential("New " + what, "Store the new credential securely.",
+      [[result.api_secret ? "Secret API key" : "Signing secret", result.api_secret || result.signing_secret, true]], c.environment);
   });
   const edit = () => ask("Edit client", [{ name: "name", label: "Name", value: c.name, required: true },
     { name: "website_url", label: "Website", value: c.website_url }], "Save", (v) => api("PATCH", base, v)).then(reload);
   const setAddress = () => ask("Webhook address", [{ name: "url", label: "Address", type: "url", required: true,
     value: hook && hook.url, maxlength: 500 }], "Save and turn on", async (v) => {
     const saved = await api("PUT", base + "/webhook", v);
-    if (saved.signing_secret) notice("Copy this signing secret now, it is not shown again: " + saved.signing_secret);
+    if (saved.signing_secret) revealCredential("Webhook signing secret", "Store this credential securely.",
+      [["Signing secret", saved.signing_secret, true]], c.environment);
   }).then(reload);
   const nodes = [el("p", {}, el("a", { href: "#clients" }, "All clients")), el("h1", {}, c.name),
     facts([["Key ID", c.api_key_id], ["Status", c.status], ["Website", c.website_url], ["Secret changed", when(c.credentials_rotated_at)],
@@ -111,7 +294,7 @@ export async function client(id) {
         : act("Enable", "Enable this client?", "/enable")),
       can("clients.revoke_credentials") && rotate("/rotate-secret", "API secret"),
       can("clients.revoke_credentials") && c.old_secret_expires_at && act("Stop old secret", "Stop the old secret now?", "/revoke-old-secret", undefined, "danger")),
-    shown, el("h2", {}, "Webhook")];
+    el("h2", {}, "Webhook")];
   if (!hook) {
     nodes.push(el("p", { class: "muted" }, "No address yet. Set one to be told when payments finish."),
       can("clients.update") ? button("Set address", setAddress, "") : "");

@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 
-from app.api.pages import shell
+from app.api.pages import auth_layout, shell
 
 router = APIRouter()
 
@@ -14,4 +14,4 @@ _BODY = """<main class="card"><h1 id="title">Account link</h1>
 
 @router.get("/link", include_in_schema=False)
 def link_page(request: Request) -> HTMLResponse:
-    return shell(request, "Account link", _BODY, "link.js")
+    return shell(request, "Account link", auth_layout(_BODY), "link.js")

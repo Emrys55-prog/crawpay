@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
-from app.api.pages import shell
+from app.api.pages import auth_layout, shell
 from app.api.schemas import LiveRequestIn
 from app.api.security import client_ip, same_origin, settings_of
 from app.core.errors import AppError
@@ -44,7 +44,7 @@ def upgrade(request: Request) -> RedirectResponse:
 @router.get("/go-live", include_in_schema=False)
 def go_live_page(request: Request) -> HTMLResponse:
     _live_only(request)
-    return shell(request, "Request a live account", _BODY, "golive.js")
+    return shell(request, "Request a live account", auth_layout(_BODY), "golive.js")
 
 
 @api.post("/live-requests", status_code=202, dependencies=[Depends(_live_only), Depends(same_origin)])

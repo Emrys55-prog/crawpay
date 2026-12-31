@@ -9,6 +9,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -86,6 +87,7 @@ class Settings(BaseSettings):
     # --- this deployment. Sandbox and live are two deployments that share nothing but the code.
     payment_environment: Literal["sandbox", "production"]  # no default on purpose
     live_app_url: str = ""  # sandbox only: where "Upgrade to live" sends an organization
+    sandbox_app_url: str = ""  # live only: link to the separate sandbox deployment
     trust_cf_connecting_ip: bool = False  # true only when nothing but your Cloudflare Tunnel can reach the app
 
     # --- Safaricom (deployment-wide only)
@@ -115,8 +117,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _production_guard(self) -> Settings:
-        if self.live_app_url and not self.live_app_url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
-            raise ValueError("LIVE_APP_URL must start with https://")
+        for name, value in (("LIVE_APP_URL", self.live_app_url), ("SANDBOX_APP_URL", self.sandbox_app_url)):
+            if value:
+                url = urlsplit(value)
+                local = url.hostname in {"localhost", "127.0.0.1", "::1"}
+                if (not url.hostname or url.username or url.password or url.query or url.fragment
+                        or not (url.scheme == "https" or (url.scheme == "http" and local))):
+                    raise ValueError(f"{name} must be an HTTPS base URL (HTTP is allowed on localhost)")
         if self.webhook_allow_loopback and (self.is_production or self.payment_environment != "sandbox"):
             raise ValueError("WEBHOOK_ALLOW_LOOPBACK is for sandbox development only")
         if self.app_env != "production":
