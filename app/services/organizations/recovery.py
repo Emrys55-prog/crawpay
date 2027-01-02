@@ -109,17 +109,33 @@ def open_for_organization(db: Session, organization_id: int) -> list[dict]:
                     " AND r.state IN ('pending', 'approved') AND r.expires_at > NOW() ORDER BY r.id", o=organization_id)
 
 
-def cancel(db: Session, organization_id: int, request_id: int, actor: int, ip: str) -> None:
-    done = run(db, f"UPDATE recovery_requests SET state = 'cancelled'"
-                   f" WHERE id = :i AND organization_id = :o AND state IN {OPEN}", i=request_id, o=organization_id).rowcount
-    if not done:
+def _cancelled_mail(settings: Settings, organization_id: int, request_id: int) -> list[Mail]:
+    """Tells the platform that a request it was told about is gone."""
+    if not settings.support_email:
+        return []
+    return [Mail(settings.support_email, "A recovery request was cancelled",
+                 f"Organization {organization_id}, recovery request {request_id} was cancelled. "
+                 "There is nothing to approve.")]
+
+
+def cancel(db: Session, settings: Settings, organization_id: int, request_id: int, actor: int,
+           ip: str) -> list[Mail]:
+    row = one(db, f"SELECT state FROM recovery_requests WHERE id = :i AND organization_id = :o"
+                  f" AND state IN {OPEN} FOR UPDATE", i=request_id, o=organization_id)
+    if row is None:
         raise AppError(404, "NOT_FOUND", "Recovery request not found.")
+    run(db, "UPDATE recovery_requests SET state = 'cancelled' WHERE id = :i", i=request_id)
     audit.record(db, "recovery.cancelled", user_id=actor, organization_id=organization_id,
                  resource_type="recovery_request", resource_id=request_id, ip=ip)
+    # An unconfirmed request was never reported to the platform, so there is nothing to take back.
+    return [] if row["state"] == "unconfirmed" else _cancelled_mail(settings, organization_id, request_id)
 
 
-def cancel_for_user(db: Session, user_id: int) -> None:
+def cancel_for_user(db: Session, settings: Settings, user_id: int) -> list[Mail]:
+    told = rows(db, "SELECT id, organization_id FROM recovery_requests WHERE user_id = :u"
+                    " AND state IN ('pending', 'approved') AND expires_at > NOW() FOR UPDATE", u=user_id)
     run(db, f"UPDATE recovery_requests SET state = 'cancelled' WHERE user_id = :u AND state IN {OPEN}", u=user_id)
+    return [mail for row in told for mail in _cancelled_mail(settings, row["organization_id"], row["id"])]
 
 
 def release_due(db: Session, settings: Settings, mailer: Mailer) -> int:

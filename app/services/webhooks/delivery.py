@@ -66,7 +66,7 @@ def run_due(db: Session, settings: Settings, encryption: EncryptionService, mail
             logger.error("Delivery %s failed unexpectedly: %s", job["id"], type(outcome).__name__)
             outcome = sender.Outcome("connection_failed")
         try:
-            mails = _record(db, job, outcome)
+            mails = _record(db, job, outcome, encryption)
             db.commit()
         except Exception:
             logger.exception("Could not record delivery %s", job["id"])
@@ -113,7 +113,7 @@ def end(db: Session, column: str, value: int, why: str) -> None:
             f" WHERE {column} = :v AND status IN ('PENDING', 'FAILED')", w=why, v=value)
 
 
-def _record(db: Session, job: dict, outcome: sender.Outcome) -> list[Mail]:
+def _record(db: Session, job: dict, outcome: sender.Outcome, encryption: EncryptionService) -> list[Mail]:
     """Writes one attempt and decides what happens next. The caller commits."""
     webhook = one(db, "SELECT id, url, organization_id, client_id, is_active FROM merchant_webhooks"
                       " WHERE id = :i FOR UPDATE", i=job["webhook_id"])
@@ -127,15 +127,22 @@ def _record(db: Session, job: dict, outcome: sender.Outcome) -> list[Mail]:
     common = {"i": job["id"], "a": attempts, "h": outcome.status}
     if outcome.result == "delivered":
         run(db, "UPDATE webhook_deliveries SET status = 'DELIVERED', attempts = :a, last_http_status = :h,"
-                " last_error = NULL, next_attempt_at = NULL, delivered_at = NOW() WHERE id = :i", **common)
+                " last_error = NULL, last_response_enc = NULL, next_attempt_at = NULL, delivered_at = NOW() WHERE id = :i", **common)
         return []
+    response_enc = None
+    if outcome.response_excerpt:
+        try:
+            response_enc = encryption.encrypt(outcome.response_excerpt,
+                context(job["organization_id"], job["environment"], "webhook_response"))
+        except EncryptionError:
+            logger.warning("Could not encrypt response for delivery %s", job["id"])
     error = f"HTTP {outcome.status}" if outcome.status else outcome.result
     gone = outcome.result == "gone" and webhook["url"] == job["url"]  # the address may have changed meanwhile
     final = gone or attempts >= MAX_ATTEMPTS or row["status"] == "EXHAUSTED" or not webhook["is_active"]
     delay = None if final else DELAYS[attempts - 1] * (1 + random.random() / 10)
     run(db, "UPDATE webhook_deliveries SET status = :s, attempts = :a, last_http_status = :h, last_error = :e,"
-            " next_attempt_at = IF(:d IS NULL, NULL, NOW() + INTERVAL :d SECOND) WHERE id = :i",
-        s="EXHAUSTED" if final else "FAILED", e=error, d=None if delay is None else int(delay), **common)
+            " last_response_enc = :body, next_attempt_at = IF(:d IS NULL, NULL, NOW() + INTERVAL :d SECOND) WHERE id = :i",
+        s="EXHAUSTED" if final else "FAILED", e=error, body=response_enc, d=None if delay is None else int(delay), **common)
     if gone:
         run(db, "UPDATE merchant_webhooks SET is_active = 0, disabled_reason = 'gone' WHERE id = :i",
             i=webhook["id"])

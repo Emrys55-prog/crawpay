@@ -1,4 +1,4 @@
-"""One attempt to POST a signed body. Never follows redirects, never reads the response body."""
+"""One signed POST. Redirects are never followed. Error excerpts are bounded."""
 from __future__ import annotations
 
 import asyncio
@@ -14,6 +14,7 @@ from app.services.webhooks import addresses
 CONNECT_SECONDS = 5
 TOTAL_SECONDS = 15
 MAX_ADDRESSES = 3
+MAX_RESPONSE_BYTES = 2048
 
 
 @dataclass(frozen=True)
@@ -21,14 +22,15 @@ class Outcome:
     result: str  # delivered, http_error, gone, redirect, timed_out, connection_failed, certificate_problem, ...
     status: int | None = None
     duration_ms: int = 0
+    response_excerpt: str | None = None
 
 
 async def send(url: str, body: bytes, headers: dict[str, str], settings: Settings, *, lookup=None,
                transport=None) -> Outcome:
     started = time.monotonic()
 
-    def outcome(result: str, status: int | None = None) -> Outcome:
-        return Outcome(result, status, int((time.monotonic() - started) * 1000))
+    def outcome(result: str, status: int | None = None, excerpt: str | None = None) -> Outcome:
+        return Outcome(result, status, int((time.monotonic() - started) * 1000), excerpt)
 
     try:
         target = addresses.parse(url, settings)
@@ -37,7 +39,7 @@ async def send(url: str, body: bytes, headers: dict[str, str], settings: Setting
         return outcome(exc.category)
     try:
         async with asyncio.timeout(TOTAL_SECONDS):  # a slow drip cannot keep the worker
-            status = await _post(target, found[:MAX_ADDRESSES], body, headers, transport)
+            status, excerpt = await _post(target, found[:MAX_ADDRESSES], body, headers, transport)
     except (TimeoutError, httpx2.TimeoutException):
         return outcome("timed_out")
     except Exception as exc:  # anything a strange server can provoke is a failed attempt, never a crash
@@ -45,12 +47,12 @@ async def send(url: str, body: bytes, headers: dict[str, str], settings: Setting
     if 200 <= status < 300:
         return outcome("delivered", status)
     if status == 410:
-        return outcome("gone", status)
-    return outcome("redirect" if 300 <= status < 400 else "http_error", status)
+        return outcome("gone", status, excerpt)
+    return outcome("redirect" if 300 <= status < 400 else "http_error", status, excerpt)
 
 
 async def _post(target: addresses.Target, found: list[str], body: bytes, headers: dict[str, str],
-                transport) -> int:
+                transport) -> tuple[int, str | None]:
     default = 443 if target.scheme == "https" else 80
     host_header = target.host if target.port == default else f"{target.host}:{target.port}"
     for number, address in enumerate(found, 1):
@@ -61,7 +63,7 @@ async def _post(target: addresses.Target, found: list[str], body: bytes, headers
             request = client.build_request(
                 "POST", f"{target.scheme}://{ip}:{target.port}{target.path}", content=body,
                 headers={**headers, "host": host_header, "content-type": "application/json",
-                         "user-agent": "CrawPay-Webhooks/1"},
+                         "user-agent": "CrawPay-Webhooks/1", "accept-encoding": "identity"},
                 extensions={"sni_hostname": target.host})  # TLS checks the certificate against the NAME
             try:
                 response = await client.send(request, stream=True)
@@ -69,9 +71,32 @@ async def _post(target: addresses.Target, found: list[str], body: bytes, headers
                 if number < len(found) and not _is_certificate(exc):
                     continue
                 raise
-            await response.aclose()
-            return response.status_code
+            excerpt = None
+            try:
+                if not 200 <= response.status_code < 300:
+                    excerpt = await _error_excerpt(response)
+            finally:
+                await response.aclose()
+            return response.status_code, excerpt
     raise httpx2.ConnectError("No address to connect to.")
+
+
+async def _error_excerpt(response) -> str | None:
+    """Read at most 2 KiB of uncompressed text, without delaying delivery for a slow body."""
+    content_type = response.headers.get("content-type", "").split(";")[0].lower()
+    if (not (content_type.startswith("text/") or content_type == "application/json"
+             or content_type.endswith("+json")) or response.headers.get("content-encoding", "identity") != "identity"):
+        return None
+    data = bytearray()
+    try:
+        async with asyncio.timeout(1):
+            async for chunk in response.aiter_raw():
+                data.extend(chunk[:MAX_RESPONSE_BYTES - len(data)])
+                if len(data) >= MAX_RESPONSE_BYTES:
+                    break
+    except Exception:  # an unreadable body must not change the HTTP delivery result
+        return None
+    return data.decode("utf-8", errors="replace") or None
 
 
 def _is_certificate(exc: BaseException | None) -> bool:

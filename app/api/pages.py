@@ -26,10 +26,10 @@ def shell(request: Request, title: str, body: str, script: str) -> HTMLResponse:
             f'<title>{escape(title)} | {escape(settings.app_name)} {environment}</title>'
             f'<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">'
             f'<link rel="stylesheet" href="/assets/crawpay-tokens.css?v=d8-1">'
-            f'<link rel="stylesheet" href="/assets/app.css?v=d8-1"></head>\n'
+            f'<link rel="stylesheet" href="/assets/app.css?v=d4-2"></head>\n'
             f'<body class="{environment.lower()}"><div class="environment-corner">'
             f'<span class="env">{environment}</span>{other_link}</div>\n'
-            f'{body}\n<script type="module" src="/assets/{script}?v=d8-1"></script></body></html>')
+            f'{body}\n<script type="module" src="/assets/{script}?v=d4-2"></script></body></html>')
     return HTMLResponse(html, headers={"Content-Security-Policy": CSP, "Referrer-Policy": "no-referrer"})
 
 
@@ -53,3 +53,9 @@ def home() -> RedirectResponse:
 @router.get("/app", include_in_schema=False)
 def dashboard(request: Request) -> HTMLResponse:
     return shell(request, "Dashboard", _APP, "app.js")
+
+
+@router.get("/payment-receipt/{transaction_id}", include_in_schema=False)
+def payment_receipt(transaction_id: int, request: Request) -> HTMLResponse:
+    return shell(request, "Payment receipt", '<main id="receipt-view" class="receipt-view" aria-live="polite">'
+                 '<p>Loading receipt</p></main>', "receipt.js")

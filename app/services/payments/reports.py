@@ -59,7 +59,8 @@ def takings(db: Session, organization_id: int, first: date, last: date, group: s
             f" FROM transactions t{clause} GROUP BY period", fmt=fmt, **params)}
     periods = dict.fromkeys((first + timedelta(days=n)).strftime(fmt) for n in range((last - first).days + 1))
     empty = {"attempts": 0, "successful": 0, "finished": 0, "total": 0}
-    return [{"period": p, **_figures(found.get(p, empty))} for p in periods]
+    return [{"period": p, **_figures(found.get(p, empty)), "finished": int(found.get(p, empty)["finished"])}
+            for p in periods]
 
 
 def takings_csv(items: list[dict]) -> str:

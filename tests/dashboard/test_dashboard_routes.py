@@ -15,6 +15,8 @@ def test_reports_add_up_and_stay_in_their_organization(app, shop, world):
     assert today["total"] == 100 and today["success_rate"] == 50.0 and today["previous"]["total"] == 0
     days = data(admin.get("/reports/takings"))
     assert len(days) == 30 and days[-1]["total"] == 100
+    assert days[-1]["finished"] == 2 and days[-1]["successful"] == 1
+    assert days[-1]["success_rate"] == 50.0
     assert sum(m["total"] for m in data(admin.get("/reports/takings?group=month"))) == 100
     assert data(admin.get("/reports/clients"))[0]["total"] == 100
     assert data(admin.get("/reports/failures"))[0]["count"] == 1
@@ -43,6 +45,24 @@ def test_checklist_receipt_and_attention(shop, org, world):
     assert data(admin.get("/transactions/attention"))["payments"] == []
     world.sql("UPDATE transactions SET status = 'PENDING', created_at = NOW() - INTERVAL 1 HOUR WHERE id = :i", i=unpaid)
     assert [p["id"] for p in data(admin.get("/transactions/attention"))["payments"]] == [unpaid]
+
+
+def test_attention_separates_unknown_and_overdue_and_hides_webhooks_without_permission(shop, org, world, app):
+    admin, _ = shop
+    ids = [p["id"] for p in data(admin.get("/transactions"))["items"]]
+    world.sql("UPDATE transactions SET status = 'PENDING', created_at = NOW() - INTERVAL 1 HOUR"
+              " WHERE organization_id = :o", o=org.id)
+    world.sql("UPDATE stk_requests s JOIN transactions t ON t.stk_request_id = s.id"
+              " SET s.status = 'UNKNOWN' WHERE t.organization_id = :o AND t.id = :i", o=org.id, i=ids[0])
+    result = data(admin.get("/transactions/attention"))
+    assert result["counts"] == {"unknown": 1, "overdue": 1}
+    assert {p["id"]: p["attention_reason"] for p in result["payments"]}[ids[0]] == "unknown"
+    assert result["failed_webhooks"] == 0 and result["webhook_deliveries"] == []
+    role = world.mkrole(org.id, "Payments only " + world.tag, ["transactions.view"])
+    viewer = login(app, world.mkuser(org.id, [role]))
+    restricted = data(viewer.get("/transactions/attention"))
+    assert restricted["counts"] == result["counts"]
+    assert restricted["failed_webhooks"] is None and restricted["webhook_deliveries"] == []
 
 
 def test_a_user_sees_and_ends_only_their_own_sessions(app, org):

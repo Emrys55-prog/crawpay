@@ -12,7 +12,7 @@ from app.core.errors import AppError
 from app.db.session import get_db
 from app.services.auth import audit
 from app.services.security.encryption import EncryptionError, EncryptionService
-from app.services.webhooks import endpoints
+from app.services.webhooks import endpoints, inspector
 from app.api.merchant import _encryption
 
 router = APIRouter(prefix="/clients/{client_id}/webhook", tags=["merchant webhooks"])
@@ -117,6 +117,12 @@ def deliveries(client_id: int, status: Literal["PENDING", "DELIVERED", "FAILED",
 def delivery_detail(client_id: int, delivery_id: int, p: Principal = Depends(require("clients.view")),
                     db: Session = Depends(get_db)) -> dict:
     return _ok(endpoints.detail(db, p.organization_id, client_id, delivery_id))
+
+
+@router.get("/deliveries/{delivery_id}/inspect")
+def inspect_delivery(client_id: int, delivery_id: int, p: Principal = Depends(require("clients.view")),
+                     db: Session = Depends(get_db), encryption: EncryptionService = Depends(_encryption)) -> dict:
+    return _ok(inspector.inspect(db, encryption, p.organization_id, client_id, delivery_id))
 
 
 @router.post("/deliveries/{delivery_id}/resend", status_code=202)

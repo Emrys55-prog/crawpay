@@ -1,5 +1,5 @@
 // Overview, users, roles, organization, audit log, account, and the Super Admin screens.
-import { api, ask, button, can, confirmThen, el, facts, form, money, notice, pager, paymentStatus, state, table, when } from "./core.js?v=d8-1";
+import { api, ask, button, can, confirmThen, el, facts, form, money, notice, pager, paymentStatus, state, table, when } from "./core.js?v=d3-3";
 
 const reload = () => window.dispatchEvent(new Event("refresh"));
 const after = (promise) => promise.then(reload);

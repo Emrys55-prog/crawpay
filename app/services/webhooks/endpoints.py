@@ -133,7 +133,7 @@ def resend(db: Session, organization_id: int, client_id: int, delivery_id: int) 
         raise AppError(429, "TOO_MANY_REQUESTS", "Wait until the waiting deliveries are sent.",
                        headers={"Retry-After": "60"})
     run(db, "UPDATE webhook_deliveries SET status = 'PENDING', attempts = 0, last_error = NULL,"
-            " last_http_status = NULL, delivered_at = NULL, next_attempt_at = NOW() WHERE id = :i", i=delivery_id)
+            " last_http_status = NULL, last_response_enc = NULL, delivered_at = NULL, next_attempt_at = NOW() WHERE id = :i", i=delivery_id)
 
 
 def _require_on(webhook: dict) -> None:

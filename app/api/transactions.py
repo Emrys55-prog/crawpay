@@ -16,7 +16,8 @@ from app.db.session import get_db
 from app.services.auth import audit
 from app.services.clients import registry
 from app.services.clients.authentication import Merchant
-from app.services.payments import dashboard, simulation, stk
+from app.services.payments import dashboard, results, simulation, stk
+from app.services.auth.db import one, run
 from app.services.security.encryption import EncryptionService
 
 router = APIRouter(prefix="/transactions", tags=["payments"])
@@ -50,7 +51,7 @@ def summary(days: int = Query(7, ge=1, le=90), p: Principal = Depends(require("t
 
 @router.get("/attention")
 def needs_attention(p: Principal = Depends(require("transactions.view")), db: Session = Depends(get_db)) -> dict:
-    return _ok(dashboard.attention(db, p.organization_id))
+    return _ok(dashboard.attention(db, p.organization_id, include_webhooks="clients.view" in p.permissions))
 
 
 @router.get("/clients")
@@ -137,3 +138,26 @@ def get_deliveries(transaction_id: int, request: Request, p: Principal = Depends
 def get_receipt(transaction_id: int, p: Principal = Depends(require("transactions.view_details")),
                 db: Session = Depends(get_db)) -> dict:
     return _ok(dashboard.receipt(db, p.organization_id, transaction_id))
+
+
+@router.post("/{transaction_id}/requery")
+def request_requery(transaction_id: int, request: Request, p: Principal = Depends(require("payments.initiate")),
+                    db: Session = Depends(get_db)) -> dict:
+    if "transactions.view_details" not in p.permissions:
+        raise deny(db, request=request, p=p, error=AppError(403, "FORBIDDEN", "You do not have permission to do this."))
+    found = one(db, "SELECT stk_request_id FROM transactions WHERE id = :i AND organization_id = :o",
+                i=transaction_id, o=p.organization_id)
+    if not found:
+        raise AppError(404, "NOT_FOUND", "Payment not found.")
+    row = results.lock(db, found["stk_request_id"])
+    if row["environment"] != settings_of(request).payment_environment or not results.open_to_change(row):
+        raise AppError(409, "NOT_OPEN", "This payment cannot be queried again.")
+    if not row["checkout_request_id"]:
+        raise AppError(409, "NO_CHECKOUT_ID", "This payment has no checkout ID to query.")
+    scheduled = one(db, "SELECT next_query_at FROM stk_requests WHERE id = :i", i=row["id"])["next_query_at"]
+    if scheduled is None:
+        run(db, "UPDATE stk_requests SET next_query_at = NOW() WHERE id = :i", i=row["id"])
+    audit.record(db, "payment.requery_requested", user_id=p.user_id, organization_id=p.organization_id,
+                 resource_type="transaction", resource_id=transaction_id, ip=client_ip(request))
+    db.commit()
+    return _ok({"already_scheduled": scheduled is not None})

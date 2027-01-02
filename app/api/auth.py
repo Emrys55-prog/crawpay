@@ -47,8 +47,8 @@ def _session_info(settings: Settings, token: str, p_mfa_pending: bool, db: Sessi
 
 
 @router.post("/login")
-def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db),
-          _=Depends(same_origin)) -> dict:
+def login(body: LoginIn, request: Request, response: Response, tasks: BackgroundTasks,
+          db: Session = Depends(get_db), _=Depends(same_origin)) -> dict:
     settings, ip = settings_of(request), client_ip(request)
     email = body.email.strip().lower()
     attempt = throttle.begin_attempt(db, email, ip)
@@ -72,11 +72,13 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
     token = sessions.create(db, settings, user["id"], ip=ip, user_agent=request.headers.get("user-agent", ""),
                             pending=needs)
     run(db, "UPDATE users SET last_login_at = NOW() WHERE id = :u", u=user["id"])
+    notices = []
     if not needs:  # a complete sign-in proves the account is not locked out
-        recovery.cancel_for_user(db, user["id"])
+        notices = recovery.cancel_for_user(db, settings, user["id"])
     audit.record(db, "login.succeeded", user_id=user["id"], organization_id=user["organization_id"], ip=ip)
     info = _session_info(settings, token, needs, db, user["id"])
     db.commit()
+    tasks.add_task(request.app.state.mailer.send_all, notices)
     _cookie(response, settings, token)
     return _ok(**info)
 
@@ -229,8 +231,8 @@ def mfa_enrol(request: Request, p: Principal = Depends(pending_session), db: Ses
 
 
 @router.post("/mfa/verify")
-def mfa_verify(body: MfaVerifyIn, request: Request, response: Response, p: Principal = Depends(pending_session),
-               db: Session = Depends(get_db)) -> dict:
+def mfa_verify(body: MfaVerifyIn, request: Request, response: Response, tasks: BackgroundTasks,
+               p: Principal = Depends(pending_session), db: Session = Depends(get_db)) -> dict:
     settings, ip = settings_of(request), client_ip(request)
     if (body.code is None) == (body.recovery_code is None):
         raise AppError(422, "VALIDATION_ERROR", "Send either a code or a recovery code.")
@@ -249,7 +251,7 @@ def mfa_verify(body: MfaVerifyIn, request: Request, response: Response, p: Princ
         raise AppError(401, "INVALID_CODE", "That code is not valid.")
     throttle.mark_success(db, attempt)
     codes = mfa.confirm(db, p.user_id) if first_time else None
-    recovery.cancel_for_user(db, p.user_id)
+    notices = recovery.cancel_for_user(db, settings, p.user_id)
     token = p.token
     if p.mfa_pending:  # new token once the second factor is proven
         sessions.revoke(db, p.session_id)
@@ -261,6 +263,7 @@ def mfa_verify(body: MfaVerifyIn, request: Request, response: Response, p: Princ
     audit.record(db, "mfa.enrolled" if first_time else "mfa.verified", user_id=p.user_id,
                  organization_id=p.organization_id, ip=ip)
     db.commit()
+    tasks.add_task(request.app.state.mailer.send_all, notices)
     return _ok(csrf_token=sessions.csrf_token(settings, token), recovery_codes=codes)
 
 

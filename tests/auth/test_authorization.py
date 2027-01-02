@@ -191,7 +191,7 @@ def test_every_route_is_protected_unless_explicitly_public(app):
     # Guards against this test silently checking nothing.
     assert {("GET", "/api/v1/users"), ("POST", "/api/v1/clients"), ("GET", "/api/v1/merchant/me")} <= checked
     assert public <= checked
-    assert set(outside_api) <= {"/health", "/health/db", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/health/live", "/health/ready", "/favicon.ico", "/link", "/upgrade", "/go-live", "/", "/app"}, outside_api
+    assert set(outside_api) <= {"/health", "/health/db", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/health/live", "/health/ready", "/favicon.ico", "/link", "/upgrade", "/go-live", "/", "/app", "/payment-receipt/{transaction_id}"}, outside_api
 
 
 def test_the_public_list_is_exactly_login_setup_and_recovery(app):

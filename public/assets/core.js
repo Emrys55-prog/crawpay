@@ -88,6 +88,9 @@ export function form(fields, submitLabel, action, extra = []) {
       } catch (error) {
         const detail = Array.isArray(error.fields) ? " " + error.fields.map((e) => e.message || e.msg).join(" ") : "";
         message.textContent = error.message + detail;
+        if (error.code === "STK_PUSH_FAILED") {
+          showToast({ variant: "error", title: "M-Pesa request failed", description: error.message });
+        }
       }
       button.disabled = false;
     },
@@ -114,7 +117,9 @@ export function ask(title, fields, submitLabel, action, description = "") {
 export function button(label, action, style = "plain") {
   const node = el("button", { type: "button", class: style, onclick: async () => {
     node.disabled = true;
-    try { await action(); } catch (error) { if (error.message !== "Cancelled.") notice(error.message); }
+    try { await action(); } catch (error) {
+      if (error.message !== "Cancelled.") showToast({ variant: "error", title: "Action failed", description: error.message });
+    }
     node.disabled = false;
   } }, label);
   return node;
@@ -125,6 +130,29 @@ export function notice(text) {
     el("button", { type: "button", onclick: () => box.close() }, "Close"));
   document.body.append(box);
   box.showModal();
+}
+
+export function showToast({ title, description = "", variant = "gold", duration = 4000 }) {
+  const tone = ["success", "gold", "error"].includes(variant) ? variant : "gold";
+  const dialogs = document.querySelectorAll("dialog[open]");
+  const host = dialogs.length ? dialogs[dialogs.length - 1] : document.body;
+  let container = host.querySelector(".toast-container");
+  if (!container) {
+    container = el("div", { class: "toast-container" });
+    host.append(container);
+  }
+  const toast = el("div", { class: "toast toast-" + tone, role: tone === "error" ? "alert" : "status" });
+  let timer;
+  const dismiss = () => {
+    clearTimeout(timer);
+    toast.remove();
+    if (!container.childElementCount) container.remove();
+  };
+  toast.append(el("span", { class: "toast-badge", "aria-hidden": "true" }, { success: "✓", gold: "◆", error: "!" }[tone]),
+    el("div", { class: "toast-content" }, el("strong", {}, title), description && el("p", {}, description)),
+    el("button", { type: "button", class: "toast-close", "aria-label": "Dismiss notification", onclick: dismiss }, "×"));
+  container.append(toast);
+  if (duration > 0) timer = setTimeout(dismiss, duration);
 }
 
 export const confirmThen = (question, label, action) => ask(question, [], label, action);

@@ -1,6 +1,9 @@
-import { api, button, can, el, form, state } from "./core.js?v=d8-1";
-import { account, audit, organization, organizations, overview, platformHome, requests, roles, users } from "./admin.js?v=d8-1";
-import { client, clients, payment, payments } from "./work.js?v=d8-1";
+import { api, button, can, el, form, state } from "./core.js?v=d3-3";
+import { account, audit, organization, organizations, overview, platformHome, requests, roles, users } from "./admin.js?v=d3-3";
+import { client, clients, payment, payments } from "./work.js?v=d3-3";
+import { attention, updateAttentionCount } from "./attention.js?v=d3-3";
+import { takings } from "./takings.js?v=d4-1";
+import { clientReport } from "./client-report.js?v=d4-2";
 
 const view = document.getElementById("view");
 const root = document.getElementById("app");
@@ -263,6 +266,9 @@ const ROUTES = {
   overview: [() => state.me.user.organization_id ? can("transactions.view") : can("organizations.view"), "Overview",
     (id) => state.me.user.organization_id ? overview(id) : platformHome()],
   payments: [() => can("transactions.view"), "Payments", (id) => id ? payment(id) : payments()],
+  attention: [() => can("transactions.view"), "Needs attention", attention],
+  takings: [() => Boolean(state.me.user.organization_id) && can("transactions.view"), "Takings", takings],
+  "client-report": [() => Boolean(state.me.user.organization_id) && can("transactions.view"), "By client", clientReport],
   clients: [() => can("clients.view"), "Clients", (id) => id ? client(id) : clients()],
   users: [() => can("users.view"), "Users", users],
   roles: [() => can("roles.view"), "Roles", roles],
@@ -276,7 +282,8 @@ const ROUTES = {
 
 const SECTIONS = [
   ["Workspace", [
-    ["overview", "layout-dashboard"], ["payments", "credit-card"],
+    ["overview", "layout-dashboard"], ["Payments", "credit-card", ["payments", "attention"]],
+    ["Reports", "activity", ["takings", "client-report"]],
     ["Developers", "code-xml", ["clients"]],
   ]],
   ["Administration", [
@@ -298,7 +305,8 @@ function navigation() {
         entries.push(el("details", { class: "nav-group" },
           el("summary", {}, icon(image), el("span", { class: "nav-label" }, key), icon("chevron-right")),
           el("div", { class: "nav-children" }, ...visible.map((child) =>
-            el("a", { href: "#" + child }, ROUTES[child][1])))));
+            el("a", { href: "#" + child }, child === "payments" ? "All payments" : ROUTES[child][1],
+              child === "attention" && el("span", { class: "attention-nav-count", hidden: true }))))));
       } else if (ROUTES[key][0]()) {
         entries.push(el("a", { href: "#" + key }, icon(image), ROUTES[key][1]));
       }
@@ -383,14 +391,26 @@ function layout(me) {
       el("div", {}, el("span", { class: "sidebar-name" }, "CrawPay"), el("small", {}, "by Yamacraw"))),
     navigation(), sidebarFooter(me)), drawer);
   watchApiHealth();
+  if (can("transactions.view")) {
+    api("GET", "/transactions/attention").then(updateAttentionCount).catch(() => {});
+  }
 }
 
 let turn = 0;
-export async function route() {
+let paymentToRestore = null;
+let paymentReturn = "payments";
+export async function route(event) {
   if (!state.me) return;
   const [name, id] = location.hash.slice(1).split("/");
   const allowed = Object.keys(ROUTES).filter((k) => ROUTES[k][0]());
   const current = name || allowed[0];
+  if (current === "payments" && id && /^\d+$/.test(id)) {
+    paymentToRestore = id;
+    if (event?.oldURL) {
+      const previous = new URL(event.oldURL).hash;
+      paymentReturn = previous === "#attention" ? "attention" : "payments";
+    }
+  }
   const breadcrumb = root.querySelector(".breadcrumb-current");
   if (breadcrumb) breadcrumb.textContent = ROUTES[current]?.[1] || "Page not found";
   const workspace = root.querySelector(".workspace-menu");
@@ -412,20 +432,33 @@ export async function route() {
   }
   show(el("p", { class: "loading-state", role: "status" }, "Loading"));
   try {
-    const nodes = await ROUTES[current][2](Number(id) || null);
+    const isPaymentPanel = current === "payments" && Boolean(id);
+    if (isPaymentPanel && (!/^\d+$/.test(id) || Number(id) < 1)) throw new Error("Payment not found.");
+    const [nodes, panel] = isPaymentPanel
+      ? await Promise.all([paymentReturn === "attention" ? attention() : payments(), payment(Number(id), paymentReturn)])
+      : [await ROUTES[current][2](Number(id) || null), null];
     if (mine === turn && state.me) {
       show(...nodes);
       const title = view.querySelector("h1");
       if (title) {
         const period = current === "overview" ? view.querySelector(".period-selector") : null;
-        const actions = !id && ["payments", "clients", "users", "roles"].includes(current) ? view.querySelector(".page-actions") : null;
-        const subtitle = !id ? view.querySelector(".clients-subtitle, .team-subtitle") : null;
+      const actions = (!id || isPaymentPanel) && ["payments", "clients", "users", "roles", "takings"].includes(current) ? view.querySelector(".page-actions") : null;
+      const subtitle = !id ? view.querySelector(".clients-subtitle, .team-subtitle, .attention-subtitle, .report-subtitle") : null;
         const toolbar = el("div", { class: "page-heading" });
         title.replaceWith(toolbar);
         if (actions) toolbar.classList.add("has-page-actions");
         const heading = subtitle ? el("div", { class: "page-title-copy" }, title, subtitle) : title;
         toolbar.append(heading, ...(period ? [period] : []), ...(actions ? [actions] : []), button("Refresh", route));
       }
+      if (panel) {
+        view.append(panel);
+        panel.showModal();
+      } else if ((current === "payments" || current === "attention") && paymentToRestore) {
+        const link = view.querySelector(`a[href="#payments/${paymentToRestore}"]`);
+        if (link) link.focus();
+        paymentToRestore = null;
+        paymentReturn = "payments";
+      } else if (current !== "payments") paymentToRestore = null;
     }
   } catch (error) {
     if (mine === turn && state.me) show(el("p", { class: "error" }, error.message));

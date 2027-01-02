@@ -132,8 +132,9 @@ def recovery_requests(p: Principal = Depends(require_client_admin("organization.
 
 
 @router.post("/recovery-requests/{request_id}/cancel")
-def cancel_recovery(request_id: int, request: Request, p: Principal = Depends(require_client_admin("organization.delete")),
+def cancel_recovery(request_id: int, request: Request, tasks: BackgroundTasks, p: Principal = Depends(require_client_admin("organization.delete")),
                     db: Session = Depends(get_db)) -> dict:
-    recovery.cancel(db, p.organization_id, request_id, p.user_id, client_ip(request))
+    notices = recovery.cancel(db, settings_of(request), p.organization_id, request_id, p.user_id, client_ip(request))
     db.commit()
+    tasks.add_task(request.app.state.mailer.send_all, notices)
     return _ok({})

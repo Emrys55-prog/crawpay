@@ -203,6 +203,31 @@ def test_recovery_can_be_cancelled(app, world, root, org, outbox):
     assert c.get("/organization/recovery-requests").json()["data"] == []
 
 
+def test_the_platform_is_told_when_a_reported_request_is_cancelled(app, world, root, org, outbox, monkeypatch):
+    other = world.mkuser(org.id, [org.admin_role])
+    anon, c = Client(app), login(app, other)
+    support = "support@example.invalid"
+    monkeypatch.setattr(app.state.settings, "support_email", support)
+    told = lambda: [m for m in outbox.to(support) if m.subject == "A recovery request was cancelled"]
+
+    anon.post("/auth/recovery-request", {"email": org.admin.email})
+    login(app, org.admin)
+    assert not told()  # never confirmed, so the platform never heard of it
+
+    for cancel in ("sign-in", "button"):
+        outbox.mails.clear()
+        anon.post("/auth/recovery-request", {"email": org.admin.email})
+        anon.post("/auth/recovery-confirm", {"token": outbox.token(org.admin.email, "recovery")})
+        if cancel == "sign-in":
+            login(app, org.admin)
+        else:
+            item = c.get("/organization/recovery-requests").json()["data"][0]
+            assert c.post(f"/organization/recovery-requests/{item['id']}/cancel").status_code == 200
+        assert len(told()) == 1, cancel
+    login(app, org.admin)
+    assert len(told()) == 1  # already cancelled: no second email
+
+
 # ------------------------------------------------------------------ deletion
 def ask_and_confirm(app, root, org):
     admin = login(app, org.admin)

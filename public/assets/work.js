@@ -1,5 +1,6 @@
 // Payments, merchant clients and their webhooks.
-import { api, ask, button, can, confirmThen, el, facts, form, input, money, notice, pager, paymentStatus, state, table, when } from "./core.js?v=d8-1";
+import { api, ask, button, can, confirmThen, el, facts, form, input, money, notice, pager, paymentStatus, showToast, state, table, when } from "./core.js?v=d3-3";
+import { deliveryDetails } from "./attention.js?v=d3-3";
 
 const reload = () => window.dispatchEvent(new Event("refresh"));
 const STATUSES = ["PENDING", "SUCCESS", "FAILED", "CANCELLED", "TIMEOUT"];
@@ -26,7 +27,7 @@ async function prompt(clients) {
     v.client_id = Number(v.client_id);
     await api("POST", "/transactions", v, { headers: { "Idempotency-Key": key } });
     box.close();
-    notice("Prompt sent. The customer has not paid yet; refresh to see the result.");
+    showToast({ title: "STK prompt sent", description: "The customer has not paid yet. Refresh to see the result." });
     reload();
   }, [el("button", { type: "button", class: "plain", onclick: () => box.close() }, "Cancel")]);
   content.classList.add("mpesa-form");
@@ -123,14 +124,64 @@ export async function payments() {
         el("tbody", {}, rows))), footer)];
 }
 
-export async function payment(id) {
+export async function payment(id, returnTo = "payments") {
   const t = await api("GET", "/transactions/" + id);
-  return [el("p", {}, el("a", { href: "#payments" }, "All payments")), el("h1", {}, money(t.amount), " ", paymentStatus(t.status)),
-    facts([["ID", t.id], ["Client", t.client], ["Merchant reference", t.merchant_reference],
-      ["Account reference", t.account_reference], ["Phone", t.phone], ["Receipt", t.receipt_number],
-      ["Request", t.request_status], ["Outcome", t.outcome_reason], ["Result code", t.result_code],
-      ["Safaricom said", t.result_description || t.error_message], ["Checkout request", t.checkout_request_id],
-      ["Started", when(t.created_at)], ["Confirmed", when(t.confirmed_at)], ["Last changed", when(t.updated_at)]])];
+  const close = () => { location.hash = returnTo; };
+  const unknown = t.status === "UNKNOWN" || (t.status === "PENDING" && t.request_status === "UNKNOWN");
+  const card = (title, ...content) => el("section", { class: "payment-detail-card" }, el("h3", {}, title), ...content);
+  const rows = (pairs) => {
+    const list = el("dl", { class: "payment-detail-facts" });
+    for (const [label, value, copy] of pairs) {
+      if (value === null || value === undefined || value === "") continue;
+      list.append(el("div", { class: "payment-detail-row" }, el("dt", {}, label),
+        el("dd", {}, el("span", {}, value), copy && copyValue(String(value), "Copy", true))));
+    }
+    return list;
+  };
+  const timeline = [["Payment created", t.created_at]];
+  if (t.confirmed_at) timeline.push(["Outcome confirmed", t.confirmed_at]);
+  const events = el("ol", { class: "payment-event-list" }, ...timeline.filter(([, time]) => time).map(([label, time]) =>
+    el("li", {}, el("span", { class: "payment-event-dot", "aria-hidden": "true" }),
+      el("div", {}, el("strong", {}, label), el("time", { dateTime: time }, when(time))))));
+  const panel = el("dialog", { class: "payment-detail-panel", "aria-labelledby": "payment-detail-title",
+    oncancel: (event) => { event.preventDefault(); close(); } });
+  const receipt = t.status === "SUCCESS" && el("a", { class: "detail-action", href: "/payment-receipt/" + id,
+    target: "_blank", rel: "noopener" }, "Print receipt");
+  panel.append(el("div", { class: "payment-detail-header" },
+    el("div", { class: "detail-header-top" }, el("span", { class: "muted" }, "Payment details"),
+      el("button", { type: "button", class: "detail-close plain", "aria-label": "Close payment details", onclick: close }, "×")),
+    el("div", { class: "detail-amount-row" }, el("h2", { id: "payment-detail-title" }, money(t.amount)),
+      paymentStatus(unknown ? "UNKNOWN" : t.status)),
+    el("p", { class: "detail-reference" }, t.receipt_number || t.merchant_reference || "#" + t.id),
+    el("div", { class: "detail-actions" }, receipt, button("Refresh", reload))));
+  const body = el("div", { class: "payment-detail-body" });
+  if (unknown || t.status === "FAILED" || t.status === "PENDING") {
+    const message = unknown ? "The outcome is not yet known. Do not send this payment again."
+      : t.status === "FAILED" ? (t.outcome_reason || "The payment failed. Review the details before trying again.")
+        : "Confirmation is pending. Check the outcome before sending another payment.";
+    body.append(el("div", { class: "detail-notice" + (t.status === "FAILED" && !unknown ? " detail-notice-danger" : ""), role: "note" }, message));
+  }
+  body.append(card("Payment information", rows([["Client", t.client], ["Customer phone", t.phone],
+    ["Merchant reference", t.merchant_reference, true], ["Account reference", t.account_reference],
+    ["Receipt", t.receipt_number, true], ["Outcome", t.outcome_reason]])), card("Timeline", events));
+  if (can("clients.view")) {
+    const webhook = card("Webhook deliveries", el("p", { class: "muted", role: "status" }, "Loading deliveries"));
+    body.append(webhook);
+    api("GET", `/transactions/${id}/deliveries`).then((items) => {
+      const content = items.length ? el("ul", { class: "detail-deliveries" }, ...items.map((d) =>
+        el("li", {}, el("strong", {}, d.event), el("span", {}, d.status + " · " + d.attempts + " attempts"))))
+        : el("p", { class: "muted" }, "No webhook deliveries recorded for this payment.");
+      webhook.replaceChildren(el("h3", {}, "Webhook deliveries"), content,
+        el("a", { href: "#clients/" + t.client_id }, "Open client webhook settings"));
+    }).catch(() => webhook.replaceChildren(el("h3", {}, "Webhook deliveries"),
+      el("p", { class: "error" }, "Could not load deliveries. Refresh to try again.")));
+  }
+  body.append(el("details", { class: "payment-detail-card technical-details" }, el("summary", {}, "Technical details"),
+    rows([["Payment ID", t.id, true], ["Request status", t.request_status], ["Result code", t.result_code],
+      ["Provider message", t.result_description || t.error_message], ["Checkout request", t.checkout_request_id, true],
+      ["Environment", t.environment], ["Last changed", when(t.updated_at)]])));
+  panel.append(body);
+  return panel;
 }
 
 function copyValue(value, label = "Copy", withIcon = false) {
@@ -139,8 +190,10 @@ function copyValue(value, label = "Copy", withIcon = false) {
     try {
       await navigator.clipboard.writeText(value);
       node.textContent = "Copied!";
+      showToast({ variant: "success", title: "Copied to clipboard" });
     } catch {
       node.textContent = "Copy failed";
+      showToast({ variant: "error", title: "Copy failed", description: "Select and copy the value manually." });
     }
     setTimeout(() => { node.replaceChildren(...content()); }, 2000);
   } }, ...content());
@@ -274,6 +327,7 @@ export async function client(id) {
     const result = await ask("New " + what, [{ name: "keep", label: "The old one", options:
       [["yes", "Keeps working for 24 hours"], ["no", "Stops now"]] }], "Create it",
     (v) => api("POST", base + path, { keep_old_secret: v.keep === "yes" }));
+    showToast({ variant: "success", title: "New credential created" });
     revealCredential("New " + what, "Store the new credential securely.",
       [[result.api_secret ? "Secret API key" : "Signing secret", result.api_secret || result.signing_secret, true]], c.environment);
   });
@@ -308,18 +362,14 @@ export async function client(id) {
     rotate("/webhook/rotate-secret", "signing secret"),
     hook.old_secret_expires_at && act("Stop old signing secret", "Stop the old signing secret now?", "/webhook/revoke-old-secret", undefined, "danger"),
     hook.is_active && button("Send test", async () => { await api("POST", base + "/webhook/test"); reload(); })),
-  await deliveries(base));
+  await deliveries(base, c.name));
   return nodes;
 }
 
-async function deliveries(base) {
+async function deliveries(base, clientName) {
   const box = el("div");
   let status = "", page = 1;
-  const detail = async (d) => {
-    const full = await api("GET", `${base}/webhook/deliveries/${d.id}`);
-    notice(`${full.event}: ${full.status}\n\nSent body: ${full.payload}\n\nAttempts: ` + (full.history.map((a) =>
-      `${when(a.created_at)} ${a.result} ${a.http_status || ""} ${a.duration_ms} ms`).join("; ") || "none yet"));
-  };
+  const detail = (d) => deliveryDetails({ ...d, client_id: base.split("/").pop(), client: clientName });
   const draw = async () => {
     const data = await api("GET", `${base}/webhook/deliveries?page=${page}` + (status ? "&status=" + status : ""));
     const select = input({ name: "status", label: "Delivery status", value: status,
@@ -328,7 +378,11 @@ async function deliveries(base) {
     box.replaceChildren(select, table(["Event", "Status", "Tries", "Last answer", "Created", ""], data.items.map((d) => [
       button(d.event, () => detail(d)), d.status, d.attempts, d.last_http_status || d.last_error || "", when(d.created_at),
       can("clients.update") && ["DELIVERED", "EXHAUSTED"].includes(d.status)
-        ? button("Resend", async () => { await api("POST", `${base}/webhook/deliveries/${d.id}/resend`); await draw(); }) : ""]),
+        ? button("Resend", async () => {
+          await api("POST", `${base}/webhook/deliveries/${d.id}/resend`);
+          showToast({ variant: "success", title: "Delivery queued" });
+          await draw();
+        }) : ""]),
     "Nothing has been sent yet."), pager(data, (n) => { page = n; draw().catch((x) => notice(x.message)); }));
   };
   await draw();

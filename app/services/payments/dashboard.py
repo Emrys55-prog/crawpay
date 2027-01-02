@@ -131,14 +131,33 @@ def export_csv(db: Session, organization_id: int, **filters) -> tuple[str, int]:
 ATTENTION_MINUTES = 10
 
 
-def attention(db: Session, organization_id: int) -> dict:
+def attention(db: Session, organization_id: int, *, include_webhooks: bool = False) -> dict:
     """Payments whose outcome is unknown or overdue, and webhooks that gave up."""
-    found = rows(db, f"{_LIST} WHERE t.organization_id = :o AND t.status = 'PENDING'"
-                     " AND (s.status = 'UNKNOWN' OR t.created_at < NOW() - INTERVAL :m MINUTE)"
-                     " ORDER BY t.created_at LIMIT 100", o=organization_id, m=ATTENTION_MINUTES)
-    webhooks = scalar(db, "SELECT COUNT(*) FROM webhook_deliveries WHERE organization_id = :o"
-                          " AND status = 'EXHAUSTED'", o=organization_id)
-    return {"payments": [_public(r) for r in found], "failed_webhooks": webhooks}
+    where = (" WHERE t.organization_id = :o AND t.status = 'PENDING'"
+             " AND (s.status = 'UNKNOWN' OR t.created_at < NOW() - INTERVAL :m MINUTE)")
+    params = {"o": organization_id, "m": ATTENTION_MINUTES}
+    counts = one(db, "SELECT COALESCE(SUM(CASE WHEN s.status = 'UNKNOWN' THEN 1 ELSE 0 END), 0) AS unknown,"
+                     " COALESCE(SUM(CASE WHEN s.status = 'UNKNOWN' THEN 0 ELSE 1 END), 0) AS overdue"
+                     + _FROM + where, **params)
+    found = rows(db, "SELECT t.id, t.client_id, c.name AS client, t.merchant_reference, t.phone, t.amount,"
+                     " t.status, t.outcome_reason, t.receipt_number, t.created_at, s.status AS request_status,"
+                     " (s.checkout_request_id IS NOT NULL AND s.checkout_request_id <> '') AS can_requery,"
+                     " CASE WHEN s.status = 'UNKNOWN' THEN 'unknown' ELSE 'overdue' END AS attention_reason"
+                     + _FROM + where + " ORDER BY t.created_at, t.id LIMIT 100", **params)
+    webhooks = None
+    deliveries = []
+    if include_webhooks:
+        webhooks = scalar(db, "SELECT COUNT(*) FROM webhook_deliveries WHERE organization_id = :o"
+                              " AND status = 'EXHAUSTED'", o=organization_id)
+        deliveries = rows(db, "SELECT d.id, d.client_id, c.name AS client, d.event, d.attempts,"
+                              " d.last_http_status, d.created_at FROM webhook_deliveries d"
+                              " JOIN clients c ON c.id = d.client_id AND c.organization_id = d.organization_id"
+                              " WHERE d.organization_id = :o AND d.status = 'EXHAUSTED'"
+                              " ORDER BY d.created_at, d.id LIMIT 100", o=organization_id)
+        deliveries = [{**d, "created_at": stamp(d["created_at"])} for d in deliveries]
+    return {"payments": [_public(r) for r in found],
+            "counts": {k: int(v) for k, v in counts.items()},
+            "failed_webhooks": webhooks, "webhook_deliveries": deliveries}
 
 
 def deliveries(db: Session, organization_id: int, transaction_id: int) -> list[dict]:

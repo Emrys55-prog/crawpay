@@ -41,6 +41,16 @@ def test_local_brand_assets_are_valid():
     assert (assets / "fonts" / "InterVariable.woff2").read_bytes()[:4] == b"wOF2"
 
 
+def test_receipt_shell_uses_local_script_and_csp(make_settings):
+    with TestClient(create_app(make_settings(), setup_logging=False)) as client:
+        response = client.get("/payment-receipt/12")
+        assert response.status_code == 200
+        assert "/assets/receipt.js" in response.text
+        assert 'id="receipt-view"' in response.text
+        assert "script-src 'self'" in response.headers["content-security-policy"]
+        assert client.get("/payment-receipt/not-an-id").status_code == 422
+
+
 def test_me_only_reads_the_current_organization(monkeypatch):
     monkeypatch.setattr(auth, "settings_of", lambda request: SimpleNamespace(payment_environment="sandbox", is_production=False,
                                                                             support_email=""))
